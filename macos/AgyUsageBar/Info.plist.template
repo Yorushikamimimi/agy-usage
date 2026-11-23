@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleName</key>
+    <string>AgyUsageBar</string>
+    <key>CFBundleDisplayName</key>
+    <string>AGY Usage</string>
+    <key>CFBundleIdentifier</key>
+    <string>com.local.agy-usage-bar</string>
+    <key>CFBundleExecutable</key>
+    <string>AgyUsageBar</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleVersion</key>
+    <string>1.5.0</string>
+    <key>CFBundleShortVersionString</key>
+    <string>1.5.0</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>14.0</string>
+    <key>LSUIElement</key>
+    <true/>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+    <key>AgyUsageExecutable</key>
+    <string>__AGY_USAGE_BIN__</string>
+    <key>AgyUsagePythonExecutable</key>
+    <string>__PYTHON_BIN__</string>
+</dict>
+</plist>
