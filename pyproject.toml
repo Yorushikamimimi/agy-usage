@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agy-usage"
-version = "1.7.0"
+version = "1.8.0"
 description = "Pure-local, read-only Antigravity (AGY) token usage and context CLI dashboard"
 readme = "README.md"
 requires-python = ">=3.12"
