@@ -418,3 +418,31 @@ def test_latest_model_and_context_window_follow_most_recent_known() -> None:
     assert sess_u.latest_model == "gemini-4-neon-high"
     assert sess_u.model_context_window == 512_000
 
+
+
+def test_context_trace_and_hourly_7d_buckets() -> None:
+    now = datetime(2026, 11, 22, 18, 0, 0, tzinfo=TZ_PLUS_8)
+    recs = []
+    for turn in range(1, 26):
+        created = datetime(2026, 11, 22, 1, 0, 0, tzinfo=timezone.utc) + timedelta(minutes=turn)
+        ctx = 60_000 + turn * 1_000
+        uncached, cache_read = (ctx, 0) if turn == 23 else (2_000, ctx - 2_000)
+        recs.append(_rec("convtrace0001", turn * 2, turn, created, "gemini-4-neon-medium", uncached, cache_read, 100))
+    # One step 3 days earlier at 21:30 local (13:30 UTC) and one outside the 7-day window.
+    recs.append(_rec("convtrace0002", 1, 1, datetime(2026, 11, 19, 13, 30, 0, tzinfo=timezone.utc), "gemini-4-neon-medium", 1_000, 0, 0))
+    recs.append(_rec("convtrace0002", 2, 2, datetime(2026, 11, 1, 13, 30, 0, tzinfo=timezone.utc), "gemini-4-neon-medium", 9_999, 0, 0))
+
+    pr = ParseResult(records=recs, file_count=2)
+    report = build_usage_report(pr, default_config(), Path("/tmp/brain"), now=now)
+
+    sess = next(s for s in report.sessions if s.conv_id == "convtrace0001")
+    assert len(sess.context_trace) == 20
+    assert [p[0] for p in sess.context_trace] == list(range(6, 26))
+    assert sess.context_trace[-1][1] == sess.latest_context
+    assert [p[0] for p in sess.context_trace if p[2] == 1] == [23]
+
+    assert len(report.hourly_7d) == 7 and all(len(row) == 24 for row in report.hourly_7d)
+    # Today (last row) 09:01–09:25 local holds all 25 turns of convtrace0001.
+    assert report.hourly_7d[6][9] == sum(r.step_total for r in recs if r.conv_id == "convtrace0001")
+    assert report.hourly_7d[3][21] == 1_000
+    assert sum(map(sum, report.hourly_7d)) == report.last_7d.total

@@ -22,6 +22,7 @@ struct UsageReportPayload: Decodable {
     let recent5hCacheMissCount: Int
     let recent24hBloatCount: Int
     let pace5h: Pace5hPayload
+    let hourly7d: [[Int]]?
 
     enum CodingKeys: String, CodingKey {
         case generatedAtLocal = "generated_at_local"
@@ -45,6 +46,7 @@ struct UsageReportPayload: Decodable {
         case recent5hCacheMissCount = "recent_5h_cache_miss_count"
         case recent24hBloatCount = "recent_24h_bloat_count"
         case pace5h = "pace_5h"
+        case hourly7d = "hourly_7d"
     }
 }
 
@@ -135,6 +137,8 @@ struct SessionPayload: Decodable, Identifiable {
     let modelContextWindow: Int?
     let latestModel: String?
     let isArchived: Bool?
+    /// Last turns as [planner_turn_index, step_context, is_cache_miss(0/1)].
+    let contextTrace: [[Int]]?
 
     var id: String { convId }
     var compactedPending: Bool { isCompactedPending ?? false }
@@ -175,6 +179,7 @@ struct SessionPayload: Decodable, Identifiable {
         case modelContextWindow = "model_context_window"
         case latestModel = "latest_model"
         case isArchived = "is_archived"
+        case contextTrace = "context_trace"
     }
 
     func isOverSuggestedLine(highThreshold: Int) -> Bool {

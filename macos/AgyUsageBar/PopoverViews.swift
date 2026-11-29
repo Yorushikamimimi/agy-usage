@@ -459,6 +459,15 @@ private struct SessionFocusCard: View {
                     fillColor: statusColor
                 )
 
+                if let trace = session.contextTrace, trace.count >= 2 {
+                    ContextSparkline(
+                        convId: session.convId,
+                        points: trace.compactMap(ContextTracePoint.init),
+                        highThreshold: cap,
+                        lineColor: statusColor
+                    )
+                }
+
                 HStack {
                     Text(bloatAdviceText(session.bloatLevel))
                         .font(.system(size: 10.5, weight: .semibold))
@@ -668,6 +677,9 @@ private struct StatsTabView: View {
     var body: some View {
         VStack(spacing: 10) {
             Trends7dCard(buckets: report.trends7d, showCost: store.showCost)
+            if let hourly = report.hourly7d, hourly.count == report.trends7d.count, !hourly.isEmpty {
+                HourlyHeatmapCard(rows: hourly, dayLabels: report.trends7d.map(\.label))
+            }
             ModelsCard(models: report.models, showCost: store.showCost)
             RecentSessionsCard(
                 store: store,
@@ -945,6 +957,307 @@ private struct FooterBarView: View {
                 .foregroundStyle(.tertiary)
         }
         .font(.system(size: 10).monospacedDigit())
+    }
+}
+
+struct ContextTracePoint {
+    let turn: Int
+    let context: Int
+    let isMiss: Bool
+
+    init?(_ raw: [Int]) {
+        guard raw.count >= 3 else { return nil }
+        turn = raw[0]
+        context = raw[1]
+        isMiss = raw[2] != 0
+    }
+}
+
+/// View-local UI state kept in an ObservableObject: the command-line `swiftc` build has no
+/// SwiftUI macro plugin, so `@State` (a macro in current SDKs) is unavailable here.
+private final class SparklineUIState: ObservableObject {
+    @Published var drawProgress: CGFloat = 0
+    @Published var hoverIndex: Int?
+}
+
+private final class HeatmapUIState: ObservableObject {
+    @Published var hoverCell: Int?  // day * 24 + hour
+    @Published var appeared = false
+}
+
+/// Context size of the last N turns, scaled so the suggested-compact line sits near the top.
+private struct ContextSparkline: View {
+    let convId: String
+    let points: [ContextTracePoint]
+    let highThreshold: Int
+    let lineColor: Color
+
+    @StateObject private var ui = SparklineUIState()
+
+    private let chartHeight: CGFloat = 40
+    private let pad: CGFloat = 3
+
+    var body: some View {
+        let maxCtx = points.map(\.context).max() ?? 0
+        let domain = Double(max(highThreshold, maxCtx, 1)) * 1.05
+        let missCount = points.filter(\.isMiss).count
+        let avgGrowth = points.count >= 2
+            ? (points.last!.context - points.first!.context) / (points.count - 1)
+            : 0
+
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 4) {
+                Text(hoverCaption ?? "最近 \(points.count) 轮上下文")
+                    .font(.system(size: 10).monospacedDigit())
+                    .foregroundStyle(ui.hoverIndex == nil ? .tertiary : .secondary)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                Text("每轮约 \(avgGrowth >= 0 ? "+" : "")\(AgyFormat.compact(avgGrowth))")
+                    .font(.system(size: 10).monospacedDigit())
+                    .foregroundStyle(.tertiary)
+                if missCount > 0 {
+                    Circle().fill(Color.red).frame(width: 5, height: 5)
+                    Text("缓存失效 \(missCount)")
+                        .font(.system(size: 10).monospacedDigit())
+                        .foregroundStyle(.tertiary)
+                }
+            }
+
+            GeometryReader { geo in
+                let w = geo.size.width
+                let xAt: (Int) -> CGFloat = { i in
+                    pad + CGFloat(i) * (w - 2 * pad) / CGFloat(max(1, points.count - 1))
+                }
+                let yAt: (Int) -> CGFloat = { v in
+                    chartHeight - pad - CGFloat(Double(v) / domain) * (chartHeight - 2 * pad)
+                }
+                let capY = yAt(highThreshold)
+
+                ZStack(alignment: .topLeading) {
+                    Path { path in
+                        path.move(to: CGPoint(x: 0, y: capY))
+                        path.addLine(to: CGPoint(x: w, y: capY))
+                    }
+                    .stroke(Color.red.opacity(0.45), style: StrokeStyle(lineWidth: 0.8, dash: [3, 3]))
+
+                    Text(AgyFormat.shortThreshold(highThreshold))
+                        .font(.system(size: 8.5).monospacedDigit())
+                        .foregroundStyle(Color.red.opacity(0.7))
+                        .position(x: 14, y: capY + 7)
+
+                    Path { path in
+                        path.move(to: CGPoint(x: xAt(0), y: chartHeight))
+                        for (i, pt) in points.enumerated() {
+                            path.addLine(to: CGPoint(x: xAt(i), y: yAt(pt.context)))
+                        }
+                        path.addLine(to: CGPoint(x: xAt(points.count - 1), y: chartHeight))
+                        path.closeSubpath()
+                    }
+                    .fill(LinearGradient(
+                        colors: [lineColor.opacity(0.26), lineColor.opacity(0.0)],
+                        startPoint: .top, endPoint: .bottom
+                    ))
+                    .opacity(Double(ui.drawProgress))
+
+                    Path { path in
+                        for (i, pt) in points.enumerated() {
+                            let p = CGPoint(x: xAt(i), y: yAt(pt.context))
+                            if i == 0 { path.move(to: p) } else { path.addLine(to: p) }
+                        }
+                    }
+                    .trim(from: 0, to: ui.drawProgress)
+                    .stroke(lineColor, style: StrokeStyle(lineWidth: 1.6, lineCap: .round, lineJoin: .round))
+
+                    ForEach(Array(points.enumerated()), id: \.offset) { i, pt in
+                        if pt.isMiss {
+                            Circle()
+                                .fill(Color.red)
+                                .frame(width: 5.5, height: 5.5)
+                                .position(x: xAt(i), y: yAt(pt.context))
+                                .opacity(Double(ui.drawProgress))
+                        }
+                    }
+
+                    if let last = points.last {
+                        Circle()
+                            .fill(lineColor)
+                            .overlay(Circle().strokeBorder(Color.white.opacity(0.9), lineWidth: 1.2))
+                            .frame(width: 6.5, height: 6.5)
+                            .position(x: xAt(points.count - 1), y: yAt(last.context))
+                            .opacity(Double(ui.drawProgress))
+                    }
+
+                    if let hi = ui.hoverIndex, hi < points.count {
+                        Path { path in
+                            path.move(to: CGPoint(x: xAt(hi), y: 0))
+                            path.addLine(to: CGPoint(x: xAt(hi), y: chartHeight))
+                        }
+                        .stroke(Color.primary.opacity(0.18), lineWidth: 0.8)
+                        Circle()
+                            .strokeBorder(Color.primary, lineWidth: 1.2)
+                            .frame(width: 7, height: 7)
+                            .position(x: xAt(hi), y: yAt(points[hi].context))
+                    }
+                }
+                .contentShape(Rectangle())
+                .onContinuousHover { phase in
+                    switch phase {
+                    case .active(let loc):
+                        let step = (w - 2 * pad) / CGFloat(max(1, points.count - 1))
+                        let idx = Int(((loc.x - pad) / step).rounded())
+                        ui.hoverIndex = min(max(0, idx), points.count - 1)
+                    case .ended:
+                        ui.hoverIndex = nil
+                    }
+                }
+            }
+            .frame(height: chartHeight)
+        }
+        .onAppear { animateIn() }
+        .onChange(of: convId) { _, _ in
+            ui.drawProgress = 0
+            animateIn()
+        }
+    }
+
+    private var hoverCaption: String? {
+        guard let hi = ui.hoverIndex, hi < points.count else { return nil }
+        let pt = points[hi]
+        return "T\(pt.turn) · \(AgyFormat.compact(pt.context))\(pt.isMiss ? " · 缓存失效" : "")"
+    }
+
+    private func animateIn() {
+        withAnimation(.easeOut(duration: 0.9)) { ui.drawProgress = 1 }
+    }
+}
+
+/// 7 local days x 24 local hours of total tokens.
+private struct HourlyHeatmapCard: View {
+    let rows: [[Int]]
+    let dayLabels: [String]
+
+    @StateObject private var ui = HeatmapUIState()
+
+    var body: some View {
+        let maxVal = rows.flatMap { $0 }.max() ?? 0
+
+        CardSurface {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("近 7 天 × 24 小时用量")
+                        .font(.system(size: 12, weight: .semibold))
+                    Spacer()
+                    Text("本地时间 · 按总 token")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.tertiary)
+                }
+
+                VStack(spacing: 2) {
+                    ForEach(Array(rows.enumerated()), id: \.offset) { d, row in
+                        HStack(spacing: 2) {
+                            Text(shortDay(d))
+                                .font(.system(size: 10).monospacedDigit())
+                                .foregroundStyle(.secondary)
+                                .frame(width: 58, alignment: .leading)
+                            ForEach(0..<24, id: \.self) { h in
+                                HeatmapCell(
+                                    color: cellColor(h < row.count ? row[h] : 0, maxVal: maxVal),
+                                    cellId: d * 24 + h,
+                                    delay: Double(h) * 0.01 + Double(d) * 0.02,
+                                    ui: ui
+                                )
+                            }
+                        }
+                    }
+                    HStack(spacing: 2) {
+                        Color.clear.frame(width: 58, height: 1)
+                        ForEach(0..<24, id: \.self) { h in
+                            Text(h % 6 == 0 ? "\(h)" : "")
+                                .font(.system(size: 8.5).monospacedDigit())
+                                .foregroundStyle(.tertiary)
+                                .fixedSize()
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
+                }
+
+                HStack(spacing: 3) {
+                    Text(footerText(maxVal: maxVal))
+                        .font(.system(size: 10).monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    Spacer(minLength: 6)
+                    Text("少").font(.system(size: 9)).foregroundStyle(.tertiary)
+                    ForEach([0.0, 0.05, 0.2, 0.5, 1.0], id: \.self) { r in
+                        RoundedRectangle(cornerRadius: 2)
+                            .fill(cellColor(Int(r * Double(maxVal)), maxVal: maxVal))
+                            .frame(width: 9, height: 9)
+                    }
+                    Text("多").font(.system(size: 9)).foregroundStyle(.tertiary)
+                }
+            }
+        }
+        .onAppear { ui.appeared = true }
+    }
+
+    private func cellColor(_ v: Int, maxVal: Int) -> Color {
+        guard v > 0, maxVal > 0 else { return Color.primary.opacity(0.07) }
+        return Color.teal.opacity(0.22 + 0.78 * sqrt(Double(v) / Double(maxVal)))
+    }
+
+    private func shortDay(_ d: Int) -> String {
+        guard d < dayLabels.count else { return "" }
+        let raw = dayLabels[d]  // "2026-11-23 (周一)"
+        guard raw.count >= 14,
+              let open = raw.firstIndex(of: "("), let close = raw.firstIndex(of: ")") else { return raw }
+        let mmdd = raw[raw.index(raw.startIndex, offsetBy: 5)..<raw.index(raw.startIndex, offsetBy: 10)]
+        return "\(mmdd) \(raw[raw.index(after: open)..<close])"
+    }
+
+    private func footerText(maxVal: Int) -> String {
+        if let cell = ui.hoverCell, cell / 24 < rows.count {
+            let day = cell / 24
+            let hour = cell % 24
+            let v = hour < rows[day].count ? rows[day][hour] : 0
+            let amount = v > 0 ? AgyFormat.compact(v) : "无用量"
+            return "\(shortDay(day)) \(hour):00–\(hour + 1):00 · \(amount)"
+        }
+        guard maxVal > 0 else { return "近 7 天暂无用量" }
+        var hourSum = [Int](repeating: 0, count: 24)
+        for row in rows { for h in 0..<min(24, row.count) { hourSum[h] += row[h] } }
+        var bestH = 0
+        var best = -1
+        for h in 0..<23 where hourSum[h] + hourSum[h + 1] > best {
+            best = hourSum[h] + hourSum[h + 1]
+            bestH = h
+        }
+        return "最忙时段 \(bestH):00–\(bestH + 2):00 · 单小时峰值 \(AgyFormat.compact(maxVal))"
+    }
+}
+
+private struct HeatmapCell: View {
+    let color: Color
+    let cellId: Int
+    let delay: Double
+    @ObservedObject var ui: HeatmapUIState
+
+    var body: some View {
+        let isHover = ui.hoverCell == cellId
+        let shape = RoundedRectangle(cornerRadius: 2, style: .continuous)
+        shape
+            .fill(color)
+            .overlay(shape.strokeBorder(Color.primary.opacity(isHover ? 0.8 : 0), lineWidth: 1))
+            .aspectRatio(1, contentMode: .fit)
+            .scaleEffect(ui.appeared ? 1 : 0.3)
+            .opacity(ui.appeared ? 1 : 0)
+            .animation(.easeOut(duration: 0.3).delay(delay), value: ui.appeared)
+            .onHover { inside in
+                if inside {
+                    ui.hoverCell = cellId
+                } else if ui.hoverCell == cellId {
+                    ui.hoverCell = nil
+                }
+            }
     }
 }
 

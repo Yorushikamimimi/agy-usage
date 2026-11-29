@@ -168,10 +168,13 @@ def _load_report(data_dir: Path, config_path: Path | None) -> UsageReport:
 
 
 def _compact_payload(payload: dict[str, object], report: UsageReport) -> None:
-    """Shrink root --json for the menubar: drop per-session step traces, keep only 5h cache-miss alerts."""
+    """Shrink root --json for the menubar: drop per-session step traces (keep the compact context_trace
+    for unarchived sessions), keep only 5h cache-miss alerts."""
     for sess in payload.get("sessions") or []:  # type: ignore[union-attr]
         if isinstance(sess, dict):
             sess.pop("recent_steps", None)
+            if sess.get("is_archived"):
+                sess["context_trace"] = []
     recent_miss, _ = filter_alerts_by_window(report, "5h")
     keep = {(a.conv_id, a.step_index, a.timestamp_local) for a in recent_miss}
     payload["cache_miss_alerts"] = [

@@ -10,6 +10,7 @@ from pathlib import Path
 from agy_usage.config import (
     AppConfig,
     ModelPrice,
+    Thresholds,
     resolve_alias,
     resolve_model_context_window,
     resolve_model_price,
@@ -86,6 +87,8 @@ class SessionStats:
     model_context_window: int | None = None
     latest_model: str = "unknown"
     is_archived: bool = False
+    # Last CONTEXT_TRACE_TURNS turns as compact [planner_turn_index, step_context, is_cache_miss(0/1)]
+    context_trace: list[list[int]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, object]:
         return asdict(self)
@@ -220,6 +223,8 @@ class UsageReport:
     recent_24h_bloat_count: int = 0
     context_warn_threshold: int = 150_000
     pace_5h: Pace5hStats = field(default_factory=_default_pace_5h)
+    # 7 local days (same order as trends_7d) x 24 local hours of total tokens
+    hourly_7d: list[list[int]] = field(default_factory=list)
 
     def to_dict(self, include_cost: bool = True) -> dict[str, object]:
         payload = asdict(self)
@@ -497,6 +502,18 @@ def _compute_pace_5h(
     )
 
 
+CONTEXT_TRACE_TURNS = 20
+
+
+def _is_cache_miss(rec: StepRecord, thresholds: Thresholds) -> bool:
+    """Same rule as cache-miss alerts: a non-first turn with a big context that mostly missed cache."""
+    return (
+        rec.planner_turn_index >= 2
+        and rec.step_context >= thresholds.cache_miss_min_context
+        and rec.cache_hit_rate < thresholds.cache_miss_max_hit_rate
+    )
+
+
 def build_usage_report(
     parse_result: ParseResult,
     config: AppConfig,
@@ -537,6 +554,8 @@ def build_usage_report(
         d_end = datetime.combine(day + timedelta(days=1), time.min, tzinfo=local_tz)
         label = f"{day.isoformat()} ({WEEKDAY_ZH[day.weekday()]})"
         buckets_7d_bounds.append((d_start, d_end, label, _Accumulator()))
+
+    hourly_7d = [[0] * 24 for _ in range(7)]
 
     # Rolling 7d half-hour bins (336 * 30m = 7d) for personal 5h pace estimation
     win_7d_rolling_start = local_now - timedelta(days=7)
@@ -585,13 +604,11 @@ def build_usage_report(
                 if d_start <= ts_local < d_end:
                     d_acc.add(rec, step_cost, step_saved)
                     break
+            day_idx = (ts_local.date() - start_7d_day).days
+            if 0 <= day_idx < 7:
+                hourly_7d[day_idx][ts_local.hour] += rec.step_total
 
-        if (
-            rec.conv_id not in parse_result.archived_conv_ids
-            and rec.planner_turn_index >= 2
-            and rec.step_context >= thresholds.cache_miss_min_context
-            and rec.cache_hit_rate < thresholds.cache_miss_max_hit_rate
-        ):
+        if rec.conv_id not in parse_result.archived_conv_ids and _is_cache_miss(rec, thresholds):
             alias = resolve_alias(rec.conv_id, config.aliases)
             title = _normalize_title(parse_result.titles.get(rec.conv_id))
             miss_alerts_raw.append(
@@ -710,6 +727,10 @@ def build_usage_report(
             }
             for r, delta in list(zip(ordered, deltas))[-10:]
         ]
+        context_trace = [
+            [r.planner_turn_index, r.step_context, 1 if _is_cache_miss(r, thresholds) else 0]
+            for r in ordered[-CONTEXT_TRACE_TURNS:]
+        ]
 
         s_stats = s_acc.to_token_stats()
         session_obj = SessionStats(
@@ -740,6 +761,7 @@ def build_usage_report(
             model_context_window=model_context_window,
             latest_model=latest_model,
             is_archived=is_archived,
+            context_trace=context_trace,
         )
         sessions_list.append(session_obj)
 
@@ -845,6 +867,7 @@ def build_usage_report(
         recent_24h_bloat_count=recent_24h_bloat,
         context_warn_threshold=thresholds.context_warn,
         pace_5h=pace_5h,
+        hourly_7d=hourly_7d,
     )
 
 

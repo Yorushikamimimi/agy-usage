@@ -33,6 +33,12 @@
 
 macOS 菜单栏应用把同样的信息放进顶部状态栏：一个 4 格像素小图标按上下文状态着色（正常绿 / 偏大橙 / 超线红 / 已压缩蓝），点开是一屏的概览和统计弹窗，可以切换、固定查看某个对话。
 
+| 概览：当前对话上下文、最近 20 轮折线（红点 = 缓存失效） | 统计：近 7 天趋势、7 天 × 24 小时用量热力图 |
+|---|---|
+| ![菜单栏弹窗概览页](docs/menubar-overview.png) | ![菜单栏弹窗统计页](docs/menubar-stats.png) |
+
+（截图使用 `scripts/make_demo_data.py` 生成的虚构数据。）
+
 ## 怎么用
 
 一个典型场景：你在反重力里和 Agent 聊了一下午，想知道这个对话是不是太长了。
@@ -94,6 +100,13 @@ open dist/AgyUsageBar.app
 ```bash
 pip install -e . pytest
 pytest -q
+```
+
+用虚构数据预览（不碰真实日志）：
+
+```bash
+python3 scripts/make_demo_data.py
+AGY_DATA_DIR="$PWD/dist/demo-data/brain" agy-usage
 ```
 
 ## 许可证

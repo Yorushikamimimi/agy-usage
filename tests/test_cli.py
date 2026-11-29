@@ -621,3 +621,5 @@ def test_root_json_compact_drops_step_traces_and_old_alerts(
     assert compact["cache_miss_alerts"][0]["step_index"] == 3
     assert "recent_steps" not in compact["sessions"][0]
     assert compact["summary"] == full["summary"]
+    assert [pt[0] for pt in compact["sessions"][0]["context_trace"]] == [1, 2, 3]
+    assert len(compact["hourly_7d"]) == 7
