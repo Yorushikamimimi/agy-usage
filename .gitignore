@@ -46,3 +46,6 @@ transcript*.jsonl
 .idea/
 *.swp
 *.swo
+
+# Local-only dev progress notes (kept out of the public repo)
+CURRENT_PROGRESS.md
