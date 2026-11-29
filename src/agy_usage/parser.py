@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import json
 import math
+import os
+import shutil
 import sqlite3
+import tempfile
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -214,17 +217,12 @@ def parse_transcript_file(path: Path, conv_id: str) -> tuple[list[StepRecord], i
     return records, skipped_lines
 
 
-def load_conversation_metadata(data_dir: Path) -> tuple[dict[str, str], set[str]]:
-    """Read-only, immutable lookup of conversation titles and archived flags (zero body columns)."""
-    db_path = data_dir.expanduser().resolve().parent / "conversation_summaries.db"
-    if not db_path.is_file():
-        return {}, set()
-
+def _query_metadata(uri: str) -> tuple[dict[str, str], set[str]]:
+    """Query ONLY conversation_id/title and archived flags from one SQLite URI (zero body columns)."""
     titles: dict[str, str] = {}
     archived_ids: set[str] = set()
     conn: sqlite3.Connection | None = None
     try:
-        uri = f"{db_path.as_uri()}?mode=ro&immutable=1"
         conn = sqlite3.connect(uri, uri=True, timeout=0.2)
 
         try:
@@ -260,6 +258,52 @@ def load_conversation_metadata(data_dir: Path) -> tuple[dict[str, str], set[str]
             except sqlite3.Error:
                 pass
     return titles, archived_ids
+
+
+def _query_metadata_from_private_copy(db_path: Path, wal_path: Path) -> tuple[dict[str, str], set[str]] | None:
+    """Snapshot db + db-wal into a private 0700 temp dir, query metadata, then delete the snapshot.
+
+    `immutable=1` on the live file ignores the WAL, so recently changed titles/archived flags
+    stay invisible until Antigravity checkpoints. Reading a private copy sees the WAL without
+    ever writing to (or taking locks inside) ~/.gemini/antigravity/. Returns None on any failure
+    so the caller can fall back to the immutable read of the live file.
+    """
+    tmp_dir = Path(tempfile.mkdtemp(prefix="agy-usage-meta-"))
+    try:
+        os.chmod(tmp_dir, 0o700)
+        copy_db = tmp_dir / "snapshot.db"
+        # The two copies are not atomic; a checkpoint landing in the few-ms gap could yield an
+        # inconsistent snapshot. SQLite then errors or returns nothing and we fall back below.
+        shutil.copyfile(wal_path, tmp_dir / "snapshot.db-wal")
+        shutil.copyfile(db_path, copy_db)
+        result = _query_metadata(f"{copy_db.as_uri()}?mode=rw")
+        return result if (result[0] or result[1]) else None
+    except (OSError, sqlite3.Error):
+        return None
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def load_conversation_metadata(data_dir: Path) -> tuple[dict[str, str], set[str]]:
+    """Read-only lookup of conversation titles and archived flags (zero body columns).
+
+    The live database is never opened for writing: when a non-empty WAL exists it is read via a
+    short-lived private snapshot; otherwise (or if the snapshot fails) via `mode=ro&immutable=1`.
+    """
+    db_path = data_dir.expanduser().resolve().parent / "conversation_summaries.db"
+    if not db_path.is_file():
+        return {}, set()
+
+    wal_path = db_path.with_name(db_path.name + "-wal")
+    try:
+        has_wal = wal_path.is_file() and wal_path.stat().st_size > 0
+    except OSError:
+        has_wal = False
+    if has_wal:
+        snapshot = _query_metadata_from_private_copy(db_path, wal_path)
+        if snapshot is not None:
+            return snapshot
+    return _query_metadata(f"{db_path.as_uri()}?mode=ro&immutable=1")
 
 
 def load_conversation_titles(data_dir: Path) -> dict[str, str]:

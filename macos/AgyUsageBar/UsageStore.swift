@@ -18,6 +18,7 @@ private enum CommandError: LocalizedError {
     case binaryNotFound
     case nonZeroExit(Int32, String)
     case invalidOutput(String)
+    case timedOut
 
     var errorDescription: String? {
         switch self {
@@ -28,6 +29,8 @@ private enum CommandError: LocalizedError {
             return detail.isEmpty ? "agy-usage 执行失败 (退出码 \(code))" : "agy-usage 执行失败: \(detail)"
         case .invalidOutput(let detail):
             return "解析用量数据失败: \(detail)"
+        case .timedOut:
+            return "agy-usage 执行超时 (超过 \(Int(UsageStore.commandTimeout)) 秒)，已终止，稍后自动重试"
         }
     }
 }
@@ -51,6 +54,7 @@ final class UsageStore: ObservableObject {
     private let openRefreshInterval: TimeInterval = 2.0
     private let closedRefreshInterval: TimeInterval = 6.0
     private let closedSafetyRefreshInterval: TimeInterval = 30.0
+    nonisolated static let commandTimeout: TimeInterval = 20.0
 
     init() {
         refresh(force: true)
@@ -76,7 +80,7 @@ final class UsageStore: ObservableObject {
         timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                self.refresh(force: self.isPopoverOpen)
+                self.refresh(force: false)
             }
         }
     }
@@ -93,7 +97,7 @@ final class UsageStore: ObservableObject {
             return
         }
 
-        let shouldForceRun = force || isPopoverOpen
+        let shouldForceRun = force
         let knownDataDir = report?.dataDir ?? Self.resolveDefaultDataDir()
         let prevSignature = lastObservedSignature
         let needSafetyRefresh = Date().timeIntervalSince(lastForcedClosedRefresh) >= closedSafetyRefreshInterval
@@ -358,13 +362,13 @@ final class UsageStore: ObservableObject {
         let env = ProcessInfo.processInfo.environment
 
         if let envBin = env["AGY_USAGE_BIN"], !envBin.isEmpty, fm.isExecutableFile(atPath: envBin) {
-            return CommandSpec(executable: envBin, arguments: ["--json"])
+            return CommandSpec(executable: envBin, arguments: ["--json", "--compact"])
         }
 
         if let plistBin = Bundle.main.object(forInfoDictionaryKey: "AgyUsageExecutable") as? String,
            !plistBin.isEmpty,
            fm.isExecutableFile(atPath: plistBin) {
-            return CommandSpec(executable: plistBin, arguments: ["--json"])
+            return CommandSpec(executable: plistBin, arguments: ["--json", "--compact"])
         }
 
         let fallbackBins = [
@@ -373,13 +377,13 @@ final class UsageStore: ObservableObject {
             "/opt/homebrew/bin/agy-usage",
         ]
         for candidate in fallbackBins where fm.isExecutableFile(atPath: candidate) {
-            return CommandSpec(executable: candidate, arguments: ["--json"])
+            return CommandSpec(executable: candidate, arguments: ["--json", "--compact"])
         }
 
         if let pyBin = Bundle.main.object(forInfoDictionaryKey: "AgyUsagePythonExecutable") as? String,
            !pyBin.isEmpty,
            fm.isExecutableFile(atPath: pyBin) {
-            return CommandSpec(executable: pyBin, arguments: ["-m", "agy_usage", "--json"])
+            return CommandSpec(executable: pyBin, arguments: ["-m", "agy_usage", "--json", "--compact"])
         }
 
         return nil
@@ -418,7 +422,11 @@ final class UsageStore: ObservableObject {
             group.leave()
         }
 
-        group.wait()
+        if group.wait(timeout: .now() + commandTimeout) == .timedOut {
+            process.terminate()
+            _ = group.wait(timeout: .now() + 2.0)
+            return .failure(.timedOut)
+        }
         process.waitUntilExit()
 
         guard process.terminationStatus == 0 else {

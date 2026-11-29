@@ -587,7 +587,8 @@ def build_usage_report(
                     break
 
         if (
-            rec.planner_turn_index >= 2
+            rec.conv_id not in parse_result.archived_conv_ids
+            and rec.planner_turn_index >= 2
             and rec.step_context >= thresholds.cache_miss_min_context
             and rec.cache_hit_rate < thresholds.cache_miss_max_hit_rate
         ):

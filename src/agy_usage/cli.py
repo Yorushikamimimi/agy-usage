@@ -83,6 +83,12 @@ def _build_parser() -> argparse.ArgumentParser:
         default=argparse.SUPPRESS,
         help="按 UUID 前缀、标题或备注名指定查看对话",
     )
+    parser.add_argument(
+        "--compact",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="配合 --json 精简输出 (菜单栏用): 去掉各对话 recent_steps，缓存失效告警只保留近 5h",
+    )
 
     subparsers = parser.add_subparsers(dest="command")
 
@@ -159,6 +165,21 @@ def _load_report(data_dir: Path, config_path: Path | None) -> UsageReport:
     cfg = load_config(config_path)
     parsed = load_all_transcripts(data_dir)
     return build_usage_report(parsed, cfg, data_dir)
+
+
+def _compact_payload(payload: dict[str, object], report: UsageReport) -> None:
+    """Shrink root --json for the menubar: drop per-session step traces, keep only 5h cache-miss alerts."""
+    for sess in payload.get("sessions") or []:  # type: ignore[union-attr]
+        if isinstance(sess, dict):
+            sess.pop("recent_steps", None)
+    recent_miss, _ = filter_alerts_by_window(report, "5h")
+    keep = {(a.conv_id, a.step_index, a.timestamp_local) for a in recent_miss}
+    payload["cache_miss_alerts"] = [
+        item
+        for item in payload.get("cache_miss_alerts") or []  # type: ignore[union-attr]
+        if isinstance(item, dict)
+        and (item.get("conv_id"), item.get("step_index"), item.get("timestamp_local")) in keep
+    ]
 
 
 def _match_session(report: UsageReport, conv_filter: str | None) -> SessionStats | None:
@@ -331,7 +352,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     if json_output:
-        _emit_json(report.to_dict(include_cost=show_cost))
+        payload = report.to_dict(include_cost=show_cost)
+        if getattr(args, "compact", False):
+            _compact_payload(payload, report)
+        _emit_json(payload)
         return 0
 
     conv_filter: str | None = getattr(args, "conv", None)

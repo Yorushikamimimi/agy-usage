@@ -576,3 +576,48 @@ def test_v17_archived_hiding_and_latest_model_cli(
     stats_all_out = capsys.readouterr().out
     assert "归档旧会话" in stats_all_out
     assert "(已归档)" in stats_all_out
+
+
+def test_root_json_compact_drops_step_traces_and_old_alerts(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from datetime import datetime, timedelta, timezone
+
+    data_dir = tmp_path / "brain"
+    cfg_path = tmp_path / "cfg" / "config.json"
+    now = datetime.now(timezone.utc)
+
+    def row(ts: datetime, step: int) -> str:
+        return json.dumps(
+            {
+                "step_index": step,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": ts.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "model": "gemini-4-neon-medium",
+                "input_tokens": 40_000,
+                "cache_read_tokens": 0,
+                "output_tokens": 100,
+            }
+        )
+
+    t_path = data_dir / "abab0000-0000-0000-0000-000000000006" / ".system_generated" / "logs" / "transcript.jsonl"
+    t_path.parent.mkdir(parents=True)
+    old = now - timedelta(days=2)
+    t_path.write_text(
+        "\n".join([row(old, 1), row(old + timedelta(minutes=1), 2), row(now - timedelta(minutes=5), 3)]) + "\n",
+        encoding="utf-8",
+    )
+
+    base = ["--data-dir", str(data_dir), "--config", str(cfg_path), "--json"]
+    assert main(base) == 0
+    full = json.loads(capsys.readouterr().out)
+    assert len(full["cache_miss_alerts"]) == 2
+    assert full["sessions"][0]["recent_steps"]
+
+    assert main(base + ["--compact"]) == 0
+    compact = json.loads(capsys.readouterr().out)
+    assert len(compact["cache_miss_alerts"]) == 1
+    assert compact["cache_miss_alerts"][0]["step_index"] == 3
+    assert "recent_steps" not in compact["sessions"][0]
+    assert compact["summary"] == full["summary"]

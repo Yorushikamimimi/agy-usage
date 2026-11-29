@@ -1,4 +1,4 @@
-# agy-usage 设计文档（v1.7）
+# agy-usage 设计文档（v1.7.0）
 
 ## 1. 项目定位与一句话目标
 
@@ -19,7 +19,7 @@
    - `transcript.jsonl` 解析层实施**字段白名单**：逐行解析 JSON 后，仅提取并保留以下 8 个元数据字段：
      `step_index`、`type`、`status`、`created_at`、`model`、`input_tokens`、`cache_read_tokens`、`output_tokens`。
    - 其余所有字段（包括但不限于 `content`、`thinking`、`tool_calls`、`media` 等）在解析瞬间立即丢弃。
-   - 对话元数据映射（v1.3 / v1.7）：仅通过 SQLite `file:...?mode=ro&immutable=1` 不可变只读模式查询同目录下 `conversation_summaries.db` 中 `conversation_summaries` 表的 `conversation_id` 与 `title` 两列，以及 `conversations_fts` 中 `chunk_index = -1` 元数据行的 `conversation_id` 与 `archived` 两列；绝不读取 `preview`、`raw_summary`、`user_body`、`agent_body` 或任何对话正文。
+   - 对话元数据映射（v1.3 / v1.7）：数据库存在非空 `-wal` 时，先把 `.db` 与 `.db-wal` 复制到权限 0700 的私有临时目录（`agy-usage-meta-*`）再查询，查完立即整目录删除，原文件不写、不加锁；无 WAL 或快照失败时回退为 SQLite `file:...?mode=ro&immutable=1` 不可变只读模式（该模式看不到尚未合并进主库的 WAL 改动）。两种方式都只查询同目录下 `conversation_summaries.db` 中 `conversation_summaries` 表的 `conversation_id` 与 `title` 两列，以及 `conversations_fts` 中 `chunk_index = -1` 元数据行的 `conversation_id` 与 `archived` 两列；绝不读取 `preview`、`raw_summary`、`user_body`、`agent_body` 或任何对话正文。
 3. **只读源目录与独立仓库红线**
    - 绝不向 `~/.gemini/antigravity/` 写入、修改或删除任何文件（包含不生成索引/缓存文件污染源目录）。
    - 本项目为独立仓库，不加载与本项目无关的外部个人笔记库。
@@ -31,7 +31,7 @@
 
 ### 3.1 数据源路径
 - 默认扫描路径：`~/.gemini/antigravity/brain/*/.system_generated/logs/transcript.jsonl`
-- 元数据映射源（只读不可变）：`data_dir/../conversation_summaries.db`（存在时仅读取 `conversation_id`/`title` 与 `chunk_index = -1` 的 `archived` 标志，不读取正文列，也不写入 `.db`/`.db-shm`/`.db-wal`）
+- 元数据映射源（只读）：`data_dir/../conversation_summaries.db`（有 WAL 时读私有临时快照，否则不可变只读；存在时仅读取 `conversation_id`/`title` 与 `chunk_index = -1` 的 `archived` 标志，不读取正文列，也不写入 `.db`/`.db-shm`/`.db-wal`）
 - 支持通过全局参数 `--data-dir <path>` 或环境变量 `AGY_DATA_DIR` 覆盖根目录（方便测试与自定义数据目录）。
 - 说明：`brain/*` 目录既包含主对话，也可能包含子代理（subagent）会话；1.0 统一纳入总用量统计，因为它们同样真实消耗订阅额度。
 
@@ -65,8 +65,8 @@
 ## 4. 产品功能与端侧形态（v1.7 范围）
 
 ### 4.1 形态与依赖
-- **终端 CLI（`agy-usage`）**：轻量高速、敲命令即出结果，搭配 `watch` 实时盯盘；数量单位采用极简英文缩写（`< 1,000` 原整数、`K`、`M`、`B`），实时上下文使用 20 格像素条以 `250.0K` 建议压缩线为满格（超出时明确提示 `已超 250.0K 建议线` 而非 `>100%`），对话主模型跟随最新一轮实际模型（`latest_model`）并匹配纯本地静态窗口上限（如 `512K`、`1M`，多模型切换或 `Orchestrator` 接力时附加 `(+N模型)` 提示）；默认活跃焦点、近 24h 膨胀告警与 `stats` 对话排行按方案 A 自动隐藏已归档对话（历史总账完整保留，加 `stats --all` 可查看历史归档）；趋势表采用相对峰值柱图（`用量柱图 (相对峰值)`，标出相对该表最高时段的百分比与表底说明）。
-- **macOS 原生状态栏弹窗（`dist/AgyUsageBar.app`）**：零第三方依赖，直接基于系统 Swift 6 / SwiftUI / AppKit 编译，不占 Dock（`LSUIElement`），不装开机自启 daemon；**顶部状态栏仅保留 4 格堆叠纯像素图标（按正常/偏大/超线/已压缩自动着微色，并自适应浅/深色菜单栏）**，点击展开 `404×448` 一屏紧凑 `概览 / 统计` 原生毛玻璃弹窗。概览页专注展示未归档活跃对话（**20 格长方形像素进度条**、**最新一轮模型 + 官方窗口标注 + 多模型 `(+N)` 悬浮提示**、本对话累计与最新缓存命中）、`近 7 天` 与 `历史累计` 双卡及近期健康提醒（自动隐藏已归档对话）；点击胶囊/告警/排行默认进入「临时查看」（关闭弹窗自动还原），仅主动点击图钉才锁定「已固定」（对话被归档时自动释放）；弹窗展开期间每 2s 高频刷新、收起时以 6s 只读文件元数据签名检查（包含 `transcript.jsonl` 与 `conversation_summaries.db`/`db-wal` 的 stat，外加 30s 兜底）实现低功耗同步。状态栏**默认隐藏参考费用**，可在右上角 `⋯` 菜单或右键菜单勾选开启。
+- **终端 CLI（`agy-usage`）**：轻量高速、敲命令即出结果，搭配 `watch` 实时盯盘；数量单位采用极简英文缩写（`< 1,000` 原整数、`K`、`M`、`B`），实时上下文使用 20 格像素条以 `250.0K` 建议压缩线为满格（超出时明确提示 `已超 250.0K 建议线` 而非 `>100%`），对话主模型跟随最新一轮实际模型（`latest_model`）并匹配纯本地静态窗口上限（如 `512K`、`1M`，多模型切换或 `Orchestrator` 接力时附加 `(+N模型)` 提示）；默认活跃焦点、上下文膨胀告警、缓存失效告警与 `stats` 对话排行按方案 A 自动隐藏已归档对话（历史总账完整保留，加 `stats --all` 可查看历史归档）；趋势表采用相对峰值柱图（`用量柱图 (相对峰值)`，标出相对该表最高时段的百分比与表底说明）。
+- **macOS 原生状态栏弹窗（`dist/AgyUsageBar.app`）**：零第三方依赖，直接基于系统 Swift 6 / SwiftUI / AppKit 编译，不占 Dock（`LSUIElement`），不装开机自启 daemon；**顶部状态栏仅保留 4 格堆叠纯像素图标（按正常/偏大/超线/已压缩自动着微色，并自适应浅/深色菜单栏）**，点击展开 `404×448` 一屏紧凑 `概览 / 统计` 原生毛玻璃弹窗。概览页专注展示未归档活跃对话（**20 格长方形像素进度条**、**最新一轮模型 + 官方窗口标注 + 多模型 `(+N)` 悬浮提示**、本对话累计与最新缓存命中）、`近 7 天` 与 `历史累计` 双卡及近期健康提醒（自动隐藏已归档对话）；点击胶囊/告警/排行默认进入「临时查看」（关闭弹窗自动还原），仅主动点击图钉才锁定「已固定」（对话被归档时自动释放）；弹窗展开时每 2s、收起时每 6s 做一次只读文件元数据签名检查（包含 `transcript.jsonl` 与 `conversation_summaries.db`/`db-wal` 的 stat），签名变化才重跑 CLI，另有 30s 兜底；打开弹窗时立即强制刷新一次。菜单栏调用 `agy-usage --json --compact`（去掉各对话 `recent_steps`，缓存失效告警只留近 5h），单次超过 20s 即终止并提示。状态栏**默认隐藏参考费用**，可在右上角 `⋯` 菜单或右键菜单勾选开启。
 - **运行环境**：Python 3.12+（仅 `rich` 与标准库）、macOS 原生 `swiftc`（仅 `AppKit` / `SwiftUI` / `Combine` / `Foundation`，严格零网络调用）。
 
 ### 4.2 全局选项
@@ -74,6 +74,7 @@
 - `--config <path>`：指定配置文件路径（默认 `~/.config/agy-usage/config.json`）。
 - `--json`：输出机器可读的纯净 JSON（除 `watch` 外全子命令支持）。
 - `--no-cost`：隐藏参考美元估算列与金额汇总。
+- `--compact`（仅主命令 `--json`）：菜单栏用精简输出，去掉各对话 `recent_steps`，缓存失效告警只保留近 5h。
 
 ### 4.3 子命令清单（v1.5 · 3+1 精简布局）
 
@@ -178,8 +179,9 @@
 
 ```text
 agy-usage/
+├── README.md
+├── LICENSE
 ├── DESIGN.md
-├── CURRENT_PROGRESS.md
 ├── pyproject.toml
 ├── scripts/
 │   └── build_menubar.sh      # 零依赖 swiftc 构建 dist/AgyUsageBar.app 与签名脚本
@@ -187,7 +189,7 @@ agy-usage/
 │   └── AgyUsageBar/
 │       ├── AppMain.swift             # .accessory 状态栏应用入口与防重复启动
 │       ├── Models.swift              # JSON 解码模型、K/M/B 精简格式与窗口/超线助手
-│       ├── UsageStore.swift          # 弹窗 2s/收起 6s 元数据签名刷新、临时查看 vs 固定管理
+│       ├── UsageStore.swift          # 2s/6s 元数据签名门控刷新、20s 超时、临时查看 vs 固定管理
 │       ├── StatusBarController.swift # NSStatusItem 纯像素格柱图标(状态着微色)与 Popover 生命周期
 │       ├── PopoverViews.swift        # 404×448 一屏概览/统计弹窗、20 格像素条与临时切换
 │       └── Info.plist.template       # LSUIElement 菜单栏 Bundle 模板

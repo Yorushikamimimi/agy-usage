@@ -450,3 +450,99 @@ def test_checkpoint_detection_and_privacy_boundary(
     combined = captured.out + captured.err
     for canary in canaries:
         assert canary not in combined
+
+
+def _planner_row(created_at: str, step: int, inp: int, cache: int) -> str:
+    return json.dumps(
+        {
+            "step_index": step,
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "created_at": created_at,
+            "model": "gemini-4-neon-medium",
+            "input_tokens": inp,
+            "cache_read_tokens": cache,
+            "output_tokens": 100,
+        }
+    )
+
+
+def test_wal_only_metadata_is_visible_without_touching_live_db(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import tempfile
+
+    snap_root = tmp_path / "snap_tmp"
+    snap_root.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(snap_root))
+
+    data_dir = tmp_path / "antigravity" / "brain"
+    conv_id = "55556666-aaaa-bbbb-cccc-000000000003"
+    _write_transcript(data_dir, conv_id, [_planner_row("2026-11-23T08:00:00Z", 1, 12_000, 0)])
+
+    canary_body = "CANARY_WAL_ONLY_BODY_SECRET"
+    db_path = data_dir.parent / "conversation_summaries.db"
+    writer = sqlite3.connect(db_path)
+    try:
+        writer.execute("PRAGMA journal_mode=WAL")
+        writer.execute("PRAGMA wal_autocheckpoint=0")
+        writer.execute("CREATE TABLE conversation_summaries (conversation_id text PRIMARY KEY, title text, preview text)")
+        writer.execute(
+            "CREATE TABLE conversations_fts (conversation_id text, chunk_index integer, archived integer,"
+            " title text, user_body text, agent_body text)"
+        )
+        writer.commit()
+        writer.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        # These rows live ONLY in the WAL (writer still open, autocheckpoint disabled).
+        writer.execute("INSERT INTO conversation_summaries VALUES (?, ?, ?)", (conv_id, "WAL 新标题", canary_body))
+        writer.execute("INSERT INTO conversations_fts VALUES (?, -1, 1, 'WAL 新标题', '', '')", (conv_id,))
+        writer.execute("INSERT INTO conversations_fts VALUES (?, 0, 0, '', ?, ?)", (conv_id, canary_body, canary_body))
+        writer.commit()
+
+        wal_path = db_path.with_name(db_path.name + "-wal")
+        shm_path = db_path.with_name(db_path.name + "-shm")
+        assert wal_path.stat().st_size > 0
+        # Immutable read of the live file cannot see WAL-only rows (the original lag).
+        uri = f"{db_path.as_uri()}?mode=ro&immutable=1"
+        probe = sqlite3.connect(uri, uri=True)
+        assert probe.execute("SELECT count(*) FROM conversation_summaries").fetchone()[0] == 0
+        probe.close()
+
+        before = {p: (p.stat().st_mtime_ns, p.stat().st_size) for p in (db_path, wal_path, shm_path)}
+        titles, archived = load_conversation_metadata(data_dir)
+        after = {p: (p.stat().st_mtime_ns, p.stat().st_size) for p in (db_path, wal_path, shm_path)}
+    finally:
+        writer.close()
+
+    assert titles == {conv_id: "WAL 新标题"}
+    assert archived == {conv_id}
+    assert canary_body not in repr((titles, archived))
+    assert before == after, "live db / wal / shm must stay byte-for-byte untouched"
+    assert list(snap_root.iterdir()) == [], "private snapshot dir must be deleted"
+
+
+def test_cache_miss_alerts_exclude_archived_conversations(tmp_path: Path) -> None:
+    data_dir = tmp_path / "brain"
+    active_id = "77778888-aaaa-bbbb-cccc-000000000004"
+    archived_id = "9999aaaa-aaaa-bbbb-cccc-000000000005"
+    rows = [
+        _planner_row("2026-11-23T08:00:00Z", 1, 40_000, 0),
+        _planner_row("2026-11-23T08:05:00Z", 2, 40_000, 0),
+    ]
+    for cid in (active_id, archived_id):
+        _write_transcript(data_dir, cid, rows)
+
+    db_path = data_dir.parent / "conversation_summaries.db"
+    conn = sqlite3.connect(db_path)
+    conn.execute(
+        "CREATE TABLE conversations_fts (conversation_id text, chunk_index integer, archived integer,"
+        " title text, user_body text, agent_body text)"
+    )
+    conn.execute("INSERT INTO conversations_fts VALUES (?, -1, 1, '', '', '')", (archived_id,))
+    conn.commit()
+    conn.close()
+
+    report = build_usage_report(load_all_transcripts(data_dir), default_config(), data_dir)
+    assert {a.conv_id for a in report.cache_miss_alerts} == {active_id}
+    # Archived usage still counts in the totals.
+    assert report.summary.steps == 4

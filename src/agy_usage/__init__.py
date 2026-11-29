@@ -1,6 +1,6 @@
 """agy-usage: pure-local, read-only Antigravity usage and context CLI."""
 
-__version__ = "1.0.0"
+__version__ = "1.7.0"
 
 ALLOWED_FIELDS: tuple[str, ...] = (
     "step_index",
