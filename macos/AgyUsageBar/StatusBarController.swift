@@ -68,15 +68,19 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
         button.title = ""
         button.attributedTitle = NSAttributedString(string: "")
 
-        if store.report != nil, let session {
-            let pinTag = (store.pinnedConvId == session.convId) ? " [已固定]" : ""
-            if session.compactedPending {
-                button.toolTip = "\(session.displayName)\(pinTag) · 已压缩（待下轮更新）"
-            } else if session.isOverSuggestedLine(highThreshold: highThreshold) {
-                button.toolTip = "\(session.displayName)\(pinTag) · 上下文 \(AgyFormat.compact(session.latestContext))（已超 \(AgyFormat.shortThreshold(highThreshold)) 建议线）"
+        if store.report != nil {
+            if let session {
+                let pinTag = (store.pinnedConvId == session.convId) ? " [已固定]" : ""
+                if session.compactedPending {
+                    button.toolTip = "\(session.displayName)\(pinTag) · 已压缩（待下轮更新）"
+                } else if session.isOverSuggestedLine(highThreshold: highThreshold) {
+                    button.toolTip = "\(session.displayName)\(pinTag) · 上下文 \(AgyFormat.compact(session.latestContext))（已超 \(AgyFormat.shortThreshold(highThreshold)) 建议线）"
+                } else {
+                    let pct = session.contextPercent(highThreshold: highThreshold)
+                    button.toolTip = "\(session.displayName)\(pinTag) · 上下文 \(AgyFormat.compact(session.latestContext)) / \(AgyFormat.shortThreshold(highThreshold)) (\(pct)%)"
+                }
             } else {
-                let pct = session.contextPercent(highThreshold: highThreshold)
-                button.toolTip = "\(session.displayName)\(pinTag) · 上下文 \(AgyFormat.compact(session.latestContext)) / \(AgyFormat.shortThreshold(highThreshold)) (\(pct)%)"
+                button.toolTip = "AGY Usage · 暂无未归档活跃对话"
             }
         } else if let err = store.errorMessage {
             button.toolTip = "AGY Usage · \(err)"

@@ -147,11 +147,11 @@ final class UsageStore: ObservableObject {
             self.lastUpdated = Date()
             self.errorMessage = nil
             if let pinned = self.pinnedConvId,
-               !decoded.sessions.contains(where: { $0.convId == pinned }) {
+               !self.visibleSessions.contains(where: { $0.convId == pinned }) {
                 self.pinnedConvId = nil
             }
             if let preview = self.previewConvId,
-               !decoded.sessions.contains(where: { $0.convId == preview }) {
+               !self.visibleSessions.contains(where: { $0.convId == preview }) {
                 self.previewConvId = nil
             }
         case .failure(let err):
@@ -164,19 +164,31 @@ final class UsageStore: ObservableObject {
         }
     }
 
+    var visibleSessions: [SessionPayload] {
+        (report?.sessions ?? []).filter { !$0.archived }
+    }
+
     var statusBarSession: SessionPayload? {
         guard let report else { return nil }
         if let pinned = pinnedConvId,
-           let matched = report.sessions.first(where: { $0.convId == pinned }) {
+           let matched = visibleSessions.first(where: { $0.convId == pinned }) {
             return matched
         }
-        return report.activeSession
+        if let active = report.activeSession, !active.archived {
+            return active
+        }
+        return visibleSessions.max {
+            if $0.lastActiveTs != $1.lastActiveTs {
+                return $0.lastActiveTs < $1.lastActiveTs
+            }
+            return $0.total < $1.total
+        }
     }
 
     var displayedSession: SessionPayload? {
-        guard let report else { return nil }
+        guard report != nil else { return nil }
         if let preview = previewConvId,
-           let matched = report.sessions.first(where: { $0.convId == preview }) {
+           let matched = visibleSessions.first(where: { $0.convId == preview }) {
             return matched
         }
         return statusBarSession
@@ -197,8 +209,7 @@ final class UsageStore: ObservableObject {
     }
 
     var quickSwitchSessions: [SessionPayload] {
-        guard let report else { return [] }
-        let sortedByRecent = report.sessions.sorted {
+        let sortedByRecent = visibleSessions.sorted {
             if $0.lastActiveTs != $1.lastActiveTs {
                 return $0.lastActiveTs > $1.lastActiveTs
             }
@@ -206,6 +217,7 @@ final class UsageStore: ObservableObject {
         }
         var top5 = Array(sortedByRecent.prefix(5))
         if let current = displayedSession,
+           !current.archived,
            !top5.contains(where: { $0.convId == current.convId }) {
             top5.append(current)
         }
@@ -213,8 +225,7 @@ final class UsageStore: ObservableObject {
     }
 
     var recentTopSessions: [SessionPayload] {
-        guard let report else { return [] }
-        let sortedByRecent = report.sessions.sorted {
+        let sortedByRecent = visibleSessions.sorted {
             if $0.lastActiveTs != $1.lastActiveTs {
                 return $0.lastActiveTs > $1.lastActiveTs
             }
@@ -248,7 +259,7 @@ final class UsageStore: ObservableObject {
             previewConvId = nil
             return
         }
-        if pinnedConvId == nil, report?.activeSession?.convId == convId {
+        if pinnedConvId == nil, statusBarSession?.convId == convId {
             previewConvId = nil
             return
         }
@@ -326,7 +337,20 @@ final class UsageStore: ObservableObject {
                 totalSize &+= size.uint64Value
             }
         }
-        return "\(count)|\(Int64((maxMtime * 1000.0).rounded()))|\(totalSize)"
+
+        let parentDir = rootURL.deletingLastPathComponent()
+        var dbParts: [String] = []
+        for fileName in ["conversation_summaries.db", "conversation_summaries.db-wal"] {
+            let dbFilePath = parentDir.appendingPathComponent(fileName, isDirectory: false).path
+            if let attrs = try? fm.attributesOfItem(atPath: dbFilePath) {
+                let mtimeMs = Int64((((attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0) * 1000.0).rounded())
+                let sizeVal = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
+                dbParts.append("\(mtimeMs):\(sizeVal)")
+            } else {
+                dbParts.append("0:0")
+            }
+        }
+        return "\(count)|\(Int64((maxMtime * 1000.0).rounded()))|\(totalSize)|\(dbParts.joined(separator: ","))"
     }
 
     nonisolated private static func resolveCommandSpec() -> CommandSpec? {

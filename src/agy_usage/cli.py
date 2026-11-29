@@ -176,7 +176,9 @@ def _match_session(report: UsageReport, conv_filter: str | None) -> SessionStats
     ]
     if not matches:
         return None
-    return max(matches, key=lambda s: s.last_active_ts)
+    unarchived_matches = [s for s in matches if not s.is_archived]
+    pool = unarchived_matches if unarchived_matches else matches
+    return max(pool, key=lambda s: s.last_active_ts)
 
 
 def _handle_alias(args: argparse.Namespace, config_path: Path | None, json_output: bool, console: Console) -> int:
@@ -278,7 +280,12 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         if json_output:
             full = report.to_dict(include_cost=show_cost)
-            ordered = sort_sessions(report.sessions, args.sort)[:effective_top]
+            session_pool = (
+                report.sessions
+                if show_all
+                else [s for s in report.sessions if not s.is_archived]
+            )
+            ordered = sort_sessions(session_pool, args.sort)[:effective_top]
             ordered_ids = {s.conv_id for s in ordered}
             session_by_id = {
                 item["conv_id"]: item  # type: ignore[index]

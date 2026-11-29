@@ -433,3 +433,146 @@ def test_v16_over_threshold_no_gt100_window_and_compacted_cli(
     assert sess["is_compacted_pending"] is True
     assert sess["bloat_level"] == "compacted"
     assert cmp_json["context_bloat_alerts"] == []
+
+
+def test_v17_archived_hiding_and_latest_model_cli(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    data_dir = tmp_path / "brain"
+    cfg_path = tmp_path / "cfg" / "config.json"
+    now_utc = datetime.now(timezone.utc)
+    t_old_arch = (now_utc - timedelta(minutes=20)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    t_same_arch = (now_utc - timedelta(minutes=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    t_active_early = (now_utc - timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    t_active_late = (now_utc - timedelta(minutes=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    id_same_arch = "1111aaaa-0000-0000-0000-000000000001"
+    id_active = "2222bbbb-0000-0000-0000-000000000002"
+    id_distinct_arch = "3333cccc-0000-0000-0000-000000000003"
+
+    def _write(cid: str, entries: list[dict[str, object]]) -> None:
+        path = data_dir / cid / ".system_generated" / "logs" / "transcript.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("\n".join(json.dumps(e) for e in entries) + "\n", encoding="utf-8")
+
+    # Archived same-title conversation with newer timestamp & huge context
+    _write(
+        id_same_arch,
+        [
+            {
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": t_same_arch,
+                "model": "gemini-4-hydrogen-xhigh",
+                "input_tokens": 260_000,
+                "cache_read_tokens": 0,
+                "output_tokens": 500,
+            }
+        ],
+    )
+    # Distinct archived older conversation
+    _write(
+        id_distinct_arch,
+        [
+            {
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": t_old_arch,
+                "model": "gemini-4-neon-low",
+                "input_tokens": 100_000,
+                "cache_read_tokens": 0,
+                "output_tokens": 400,
+            }
+        ],
+    )
+    # Active unarchived conversation: 2 turns hydrogen-xhigh, latest turn switched to neon-high
+    _write(
+        id_active,
+        [
+            {
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": t_active_early,
+                "model": "gemini-4-hydrogen-xhigh",
+                "input_tokens": 10_000,
+                "cache_read_tokens": 0,
+                "output_tokens": 100,
+            },
+            {
+                "step_index": 2,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": t_active_early,
+                "model": "gemini-4-hydrogen-xhigh",
+                "input_tokens": 5_000,
+                "cache_read_tokens": 15_000,
+                "output_tokens": 100,
+            },
+            {
+                "step_index": 3,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": t_active_late,
+                "model": "gemini-4-neon-high",
+                "input_tokens": 5_000,
+                "cache_read_tokens": 45_000,
+                "output_tokens": 200,
+            },
+        ],
+    )
+
+    db_path = data_dir.parent / "conversation_summaries.db"
+    conn = sqlite3.connect(db_path)
+    conn.execute("CREATE TABLE conversation_summaries (conversation_id text PRIMARY KEY, title text)")
+    conn.execute("INSERT INTO conversation_summaries VALUES (?, ?)", (id_same_arch, "同名项目"))
+    conn.execute("INSERT INTO conversation_summaries VALUES (?, ?)", (id_active, "同名项目"))
+    conn.execute("INSERT INTO conversation_summaries VALUES (?, ?)", (id_distinct_arch, "归档旧会话"))
+    conn.execute(
+        "CREATE TABLE conversations_fts (conversation_id text, chunk_index integer, archived integer)"
+    )
+    conn.execute("INSERT INTO conversations_fts VALUES (?, -1, 1)", (id_same_arch,))
+    conn.execute("INSERT INTO conversations_fts VALUES (?, -1, 0)", (id_active,))
+    conn.execute("INSERT INTO conversations_fts VALUES (?, -1, 1)", (id_distinct_arch,))
+    conn.commit()
+    conn.close()
+
+    # Default summary focuses active unarchived session with latest_model + 512K + (+1模型)
+    assert main(["--data-dir", str(data_dir), "--config", str(cfg_path)]) == 0
+    default_out = capsys.readouterr().out
+    assert "2222bbbb" in default_out
+    assert "gemini-4-neon-high (+1模型)" in default_out
+    assert "512K" in default_out
+    assert "1111aaaa" not in default_out
+    assert "归档旧会话" not in default_out
+
+    # --conv matching same title prefers unarchived session
+    assert main(["--data-dir", str(data_dir), "--config", str(cfg_path), "--conv", "同名项目"]) == 0
+    conv_out = capsys.readouterr().out
+    assert "2222bbbb" in conv_out
+    assert "1111aaaa" not in conv_out
+
+    # Explicit archived prefix still lets user inspect that archived session
+    assert main(["--data-dir", str(data_dir), "--config", str(cfg_path), "--conv", "3333cccc"]) == 0
+    arch_conv_out = capsys.readouterr().out
+    assert "3333cccc" in arch_conv_out
+    assert "已归档" in arch_conv_out
+
+    # Default stats & stats --json hide archived sessions while keeping historical totals
+    assert main(["stats", "--data-dir", str(data_dir), "--config", str(cfg_path)]) == 0
+    stats_out = capsys.readouterr().out
+    assert "归档旧会话" not in stats_out
+    assert "gemini-4-neon-high (+1)" in stats_out
+
+    assert main(["stats", "--data-dir", str(data_dir), "--config", str(cfg_path), "--json"]) == 0
+    stats_json = json.loads(capsys.readouterr().out)
+    assert stats_json["total_conversations"] == 3
+    assert [s["conv_id"] for s in stats_json["sessions"]] == [id_active]
+
+    # stats --all shows archived sessions with (已归档) label
+    assert main(["stats", "--all", "--data-dir", str(data_dir), "--config", str(cfg_path)]) == 0
+    stats_all_out = capsys.readouterr().out
+    assert "归档旧会话" in stats_all_out
+    assert "(已归档)" in stats_all_out

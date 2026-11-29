@@ -62,6 +62,7 @@ class ParseResult:
     file_count: int = 0
     conversation_mtimes: dict[str, float] = field(default_factory=dict)
     titles: dict[str, str] = field(default_factory=dict)
+    archived_conv_ids: set[str] = field(default_factory=set)
     latest_checkpoints: dict[str, CheckpointInfo] = field(default_factory=dict)
     skipped_lines: int = 0
     unreadable_files: int = 0
@@ -213,42 +214,69 @@ def parse_transcript_file(path: Path, conv_id: str) -> tuple[list[StepRecord], i
     return records, skipped_lines
 
 
-def load_conversation_titles(data_dir: Path) -> dict[str, str]:
-    """Read-only, immutable lookup of conversation titles (zero body/preview columns)."""
+def load_conversation_metadata(data_dir: Path) -> tuple[dict[str, str], set[str]]:
+    """Read-only, immutable lookup of conversation titles and archived flags (zero body columns)."""
     db_path = data_dir.expanduser().resolve().parent / "conversation_summaries.db"
     if not db_path.is_file():
-        return {}
+        return {}, set()
 
     titles: dict[str, str] = {}
+    archived_ids: set[str] = set()
     conn: sqlite3.Connection | None = None
     try:
         uri = f"{db_path.as_uri()}?mode=ro&immutable=1"
         conn = sqlite3.connect(uri, uri=True, timeout=0.2)
-        rows = conn.execute(
-            "SELECT conversation_id, title FROM conversation_summaries WHERE title IS NOT NULL AND title != ''"
-        )
-        for conv_id, title in rows:
-            if isinstance(conv_id, str) and isinstance(title, str):
-                cid = conv_id.strip()
-                ttl = title.strip()
-                if cid and ttl:
-                    titles[cid] = ttl
+
+        try:
+            rows = conn.execute(
+                "SELECT conversation_id, title FROM conversation_summaries WHERE title IS NOT NULL AND title != ''"
+            )
+            for conv_id, title in rows:
+                if isinstance(conv_id, str) and isinstance(title, str):
+                    cid = conv_id.strip()
+                    ttl = title.strip()
+                    if cid and ttl:
+                        titles[cid] = ttl
+        except sqlite3.Error:
+            pass
+
+        try:
+            archived_rows = conn.execute(
+                "SELECT conversation_id FROM conversations_fts WHERE chunk_index = -1 AND archived IN (1, '1')"
+            )
+            for (conv_id,) in archived_rows:
+                if isinstance(conv_id, str):
+                    cid = conv_id.strip()
+                    if cid:
+                        archived_ids.add(cid)
+        except sqlite3.Error:
+            pass
     except (sqlite3.Error, OSError):
-        return {}
+        return {}, set()
     finally:
         if conn is not None:
             try:
                 conn.close()
             except sqlite3.Error:
                 pass
+    return titles, archived_ids
+
+
+def load_conversation_titles(data_dir: Path) -> dict[str, str]:
+    """Read-only, immutable lookup of conversation titles (zero body columns)."""
+    titles, _ = load_conversation_metadata(data_dir)
     return titles
 
 
 def load_all_transcripts(data_dir: Path) -> ParseResult:
     """Discover and parse all transcript files read-only under data_dir."""
     files = discover_transcripts(data_dir)
-    titles = load_conversation_titles(data_dir) if files else {}
-    result = ParseResult(file_count=len(files), titles=titles)
+    titles, archived_conv_ids = load_conversation_metadata(data_dir) if files else ({}, set())
+    result = ParseResult(
+        file_count=len(files),
+        titles=titles,
+        archived_conv_ids=archived_conv_ids,
+    )
 
     for conv_id, transcript_path in files:
         try:

@@ -223,6 +223,13 @@ private struct OverviewTabView: View {
                     isPreviewing: store.isPreviewing,
                     showCost: store.showCost
                 )
+            } else {
+                CardSurface {
+                    Text("暂无未归档活跃对话（已归档对话仍计入下方历史总账）")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
             }
 
             PeriodSummaryPair(
@@ -353,16 +360,32 @@ private struct SessionFocusCard: View {
                 }
 
                 HStack(spacing: 6) {
-                    Text(
-                        AgyFormat.contextWindow(session.modelContextWindow).map {
-                            "\(AgyFormat.model(session.primaryModel)) · \($0)"
-                        } ?? AgyFormat.model(session.primaryModel)
-                    )
-                    .font(.system(size: 10, weight: .medium))
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(Capsule().fill(Color.primary.opacity(0.06)))
+                    let modelLabel = AgyFormat.model(session.effectiveModel)
+                    let modelText = AgyFormat.contextWindow(session.modelContextWindow).map {
+                        "\(modelLabel) · \($0)"
+                    } ?? modelLabel
+                    let multiModelTip = session.distinctKnownModels.count > 1
+                        ? "最近一轮: \(modelLabel)\n本对话混用模型: \(session.distinctKnownModels.joined(separator: "、"))"
+                        : "当前模型: \(modelLabel)"
+
+                    Text(modelText)
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Capsule().fill(Color.primary.opacity(0.06)))
+                        .help(multiModelTip)
+
+                    if session.otherModelsCount > 0 {
+                        Text("+\(session.otherModelsCount)")
+                            .font(.system(size: 9.5, weight: .medium).monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 2)
+                            .background(Capsule().fill(Color.primary.opacity(0.06)))
+                            .help("本对话混用多个底层模型（如 Orchestrator 接力或中途切换）：\(session.distinctKnownModels.joined(separator: "、"))")
+                    }
 
                     Text(session.shortId)
                         .font(.system(size: 10, design: .monospaced))
@@ -814,9 +837,20 @@ private struct RecentSessionsCard: View {
                         .foregroundStyle(.tertiary)
                 }
 
+                if sessions.isEmpty {
+                    Text("暂无未归档对话")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                        .padding(.vertical, 4)
+                }
+
                 ForEach(sessions) { sess in
                     let isSelected = store.displayedSession?.convId == sess.convId
                     let pct = sess.contextPercent(highThreshold: highThreshold)
+                    let modelSuffix = sess.otherModelsCount > 0 ? " (+\(sess.otherModelsCount))" : ""
+                    let rowTip = sess.distinctKnownModels.count > 1
+                        ? "混用模型: \(sess.distinctKnownModels.joined(separator: "、")) · 点击临时查看"
+                        : "点击临时查看该对话"
 
                     Button {
                         store.selectPreview(sess.convId)
@@ -841,7 +875,7 @@ private struct RecentSessionsCard: View {
                                             .background(Capsule().fill(Color.accentColor.opacity(0.14)))
                                     }
                                 }
-                                Text("\(AgyFormat.model(sess.primaryModel)) · \(sess.steps) 轮 · \(AgyFormat.relativeTime(sess.lastActiveLocal))")
+                                Text("\(AgyFormat.model(sess.effectiveModel))\(modelSuffix) · \(sess.steps) 轮 · \(AgyFormat.relativeTime(sess.lastActiveLocal))")
                                     .font(.system(size: 9.5).monospacedDigit())
                                     .foregroundStyle(.secondary)
                                     .lineLimit(1)
@@ -880,6 +914,7 @@ private struct RecentSessionsCard: View {
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .help(rowTip)
 
                     if sess.id != sessions.last?.id {
                         Divider().opacity(0.4)

@@ -58,14 +58,29 @@ def _trunc_label(text: str, max_chars: int) -> str:
     return text if len(text) <= max_chars else (text[: max_chars - 1] + "…")
 
 
+def _session_effective_model(sess: SessionStats) -> str:
+    if sess.latest_model != "unknown":
+        return sess.latest_model
+    return sess.primary_model
+
+
+def _format_session_model_label(sess: SessionStats, *, suffix: str = "") -> str:
+    base = fmt_model(_session_effective_model(sess))
+    known = [m for m in sess.models if m != "unknown"]
+    if len(known) >= 2:
+        return f"{base} (+{len(known) - 1}{suffix})"
+    return base
+
+
 def _session_heading(sess: SessionStats) -> str:
     name = escape(sess.display_name)
-    model_str = escape(fmt_model(sess.primary_model))
+    model_str = escape(_format_session_model_label(sess, suffix="模型"))
     win_str = fmt_window(sess.model_context_window)
     model_info = f"{model_str} · 窗口 {win_str}" if win_str else model_str
+    archived_tag = " · 已归档" if sess.is_archived else ""
     if sess.display_name != sess.short_id:
-        return f"[cyan]{name}[/cyan]  [dim]({sess.short_id} · {model_info})[/dim]"
-    return f"[cyan]{sess.short_id}[/cyan]  [dim]({model_info})[/dim]"
+        return f"[cyan]{name}[/cyan]  [dim]({sess.short_id} · {model_info}{archived_tag})[/dim]"
+    return f"[cyan]{sess.short_id}[/cyan]  [dim]({model_info}{archived_tag})[/dim]"
 
 
 def fmt_pct(rate: float) -> str:
@@ -431,14 +446,28 @@ def render_sessions(
     console: Console,
     show_footer: bool = True,
     show_alias_hint: bool = True,
+    include_archived: bool = False,
 ) -> None:
     if report.summary.steps == 0:
         _render_empty_state(report, console)
         return
 
-    ordered = sort_sessions(report.sessions, sort_by)
-    shown = ordered[: max(1, top)]
+    session_pool = (
+        report.sessions
+        if include_archived
+        else [s for s in report.sessions if not s.is_archived]
+    )
     sort_label = SORT_LABELS.get(sort_by, sort_by)
+    if not session_pool and not include_archived:
+        console.print(
+            f"[dim]对话排行 (按{sort_label}排序): 暂无未归档对话 (加 --all 查看全部历史归档对话)[/dim]"
+        )
+        if show_footer:
+            console.print(_footer_note(report))
+        return
+
+    ordered = sort_sessions(session_pool, sort_by)
+    shown = ordered[: max(1, top)]
 
     table = Table(
         title=f"对话排行 Top {len(shown)} / {len(ordered)} (按{sort_label}排序)",
@@ -466,11 +495,15 @@ def render_sessions(
                 else ("yellow" if sess.bloat_level == "warn" else "default")
             )
             ctx_cell = Text(fmt_compact(sess.latest_context), style=ctx_style)
+        if include_archived and sess.is_archived:
+            name_cell = Text.assemble(_trunc_label(sess.display_name, 18), (" (已归档)", "dim"))
+        else:
+            name_cell = Text(_trunc_label(sess.display_name, 22))
         row: list[str | Text] = [
             str(idx),
-            Text(_trunc_label(sess.display_name, 22)),
+            name_cell,
             fmt_short_dt(sess.last_active_local),
-            fmt_model(sess.primary_model),
+            _format_session_model_label(sess),
             fmt_int(sess.steps),
             ctx_cell,
             fmt_compact(sess.total),
@@ -579,10 +612,11 @@ def _render_alerts_section(
         for item in bloat:
             badge = Text("过高", style="bold red") if item.level == "high" else Text("偏大", style="bold yellow")
             advice = "建议 /compact 或新开对话" if item.level == "high" else "可考虑 /compact"
+            bloat_model = item.latest_model if item.latest_model != "unknown" else item.primary_model
             b_table.add_row(
                 badge,
                 Text(_trunc_label(item.display_name, 20)),
-                fmt_model(item.primary_model),
+                fmt_model(bloat_model),
                 fmt_compact(item.latest_context),
                 fmt_short_dt(item.last_active_local),
                 advice,
@@ -649,6 +683,7 @@ def render_stats(
         console,
         show_footer=False,
         show_alias_hint=False,
+        include_archived=show_all,
     )
     console.print()
 
@@ -756,11 +791,12 @@ def build_watch_panel(
     steps_table.add_column("输出", justify="right")
     steps_table.add_column("缓存命中", justify="right")
 
+    focus_model = _session_effective_model(session)
     for st in display_steps:
         rate = float(st["cache_hit_rate"])
         turn_label = f"T{st['planner_turn_index']}"
         step_model = str(st["model"])
-        if step_model != session.primary_model:
+        if step_model != focus_model:
             turn_label += f" ({fmt_model(step_model)})"
         steps_table.add_row(
             turn_label,

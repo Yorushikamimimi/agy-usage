@@ -10,7 +10,12 @@ import pytest
 
 from agy_usage.cli import main
 from agy_usage.config import default_config
-from agy_usage.parser import load_all_transcripts, load_conversation_titles, parse_transcript_file
+from agy_usage.parser import (
+    load_all_transcripts,
+    load_conversation_metadata,
+    load_conversation_titles,
+    parse_transcript_file,
+)
 from agy_usage.stats import build_usage_report
 
 CANARY_CONTENT = "CANARY_SECRET_CONTENT_9F3A"
@@ -282,6 +287,109 @@ def test_conversation_summaries_db_reads_only_title_never_preview(
     corrupt_brain.mkdir(parents=True)
     (corrupt_root / "conversation_summaries.db").write_bytes(b"NOT_A_VALID_SQLITE_DB")
     assert load_conversation_titles(corrupt_brain) == {}
+    assert load_conversation_metadata(corrupt_brain) == ({}, set())
+
+
+def test_conversations_fts_reads_archived_flag_never_body(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    data_dir = tmp_path / "brain"
+    cfg_path = tmp_path / "cfg" / "config.json"
+    active_id = "11112222-aaaa-bbbb-cccc-000000000001"
+    archived_id = "33334444-aaaa-bbbb-cccc-000000000002"
+
+    for cid in (active_id, archived_id):
+        _write_transcript(
+            data_dir,
+            cid,
+            [
+                json.dumps(
+                    {
+                        "step_index": 1,
+                        "type": "PLANNER_RESPONSE",
+                        "status": "DONE",
+                        "created_at": "2026-11-23T08:00:00Z",
+                        "model": "gemini-4-neon-medium",
+                        "input_tokens": 12_000,
+                        "cache_read_tokens": 0,
+                        "output_tokens": 300,
+                    }
+                )
+            ],
+        )
+
+    canary_user_body = "CANARY_FTS_USER_BODY_SECRET"
+    canary_agent_body = "CANARY_FTS_AGENT_BODY_SECRET"
+    canary_preview = "CANARY_DB_PREVIEW_SECRET"
+
+    db_path = data_dir.parent / "conversation_summaries.db"
+    conn = sqlite3.connect(db_path)
+    conn.execute(
+        "CREATE TABLE conversation_summaries (conversation_id text PRIMARY KEY, title text, preview text)"
+    )
+    conn.execute(
+        "INSERT INTO conversation_summaries VALUES (?, ?, ?)",
+        (active_id, "活跃标题", canary_preview),
+    )
+    conn.execute(
+        "INSERT INTO conversation_summaries VALUES (?, ?, ?)",
+        (archived_id, "已归档标题", canary_preview),
+    )
+    conn.execute(
+        """
+        CREATE TABLE conversations_fts (
+            conversation_id text,
+            chunk_index integer,
+            archived integer,
+            title text,
+            user_body text,
+            agent_body text
+        )
+        """
+    )
+    conn.execute(
+        "INSERT INTO conversations_fts VALUES (?, -1, 0, ?, '', '')",
+        (active_id, "活跃标题"),
+    )
+    conn.execute(
+        "INSERT INTO conversations_fts VALUES (?, 0, 0, ?, ?, ?)",
+        (active_id, "活跃标题", canary_user_body, canary_agent_body),
+    )
+    conn.execute(
+        "INSERT INTO conversations_fts VALUES (?, -1, 1, ?, '', '')",
+        (archived_id, "已归档标题"),
+    )
+    conn.execute(
+        "INSERT INTO conversations_fts VALUES (?, 0, 0, ?, ?, ?)",
+        (archived_id, "已归档标题", canary_user_body, canary_agent_body),
+    )
+    conn.commit()
+    conn.close()
+
+    parsed = load_all_transcripts(data_dir)
+    assert parsed.titles == {active_id: "活跃标题", archived_id: "已归档标题"}
+    assert parsed.archived_conv_ids == {archived_id}
+
+    canaries = [canary_user_body, canary_agent_body, canary_preview]
+    parsed_repr = repr(parsed)
+    for canary in canaries:
+        assert canary not in parsed_repr
+
+    report = build_usage_report(parsed, default_config(), data_dir)
+    report_json = json.dumps(report.to_dict(), ensure_ascii=False)
+    for canary in canaries:
+        assert canary not in report_json
+
+    for argv in (
+        ["--data-dir", str(data_dir), "--config", str(cfg_path)],
+        ["--data-dir", str(data_dir), "--config", str(cfg_path), "--json"],
+        ["--data-dir", str(data_dir), "--config", str(cfg_path), "stats", "--all"],
+    ):
+        assert main(argv) == 0
+        captured = capsys.readouterr()
+        combined = captured.out + captured.err
+        for canary in canaries:
+            assert canary not in combined
 
 
 def test_checkpoint_detection_and_privacy_boundary(

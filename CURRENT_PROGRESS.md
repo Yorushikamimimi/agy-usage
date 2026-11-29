@@ -1,15 +1,33 @@
 # 当前进度（CURRENT_PROGRESS）
 
-- **当前状态**：`v1.6 已实机验收并正式收口，后续按日常使用反馈按需优化`
-- **最后更新时间**：2026-11-23
+- **当前状态**：`v1.7 已实机验收并正式收口（改动保留在本地工作区，尚未执行 git commit，后续按需归档或继续优化）`
+- **最后更新时间**：2026-11-29
 
-## 当前已验证基线（v1.6）
-- **单测与红线**：`pytest -q` **21 passed**（新增 `CHECKPOINT` 隐私与识别测试、压缩态与恢复测试、模型静态窗口映射与配置覆盖测试、`>250K` 不出 `>100%` 及 `/compact` CLI 测试）；Python (`src/agy_usage/`) 与 Swift (`macos/AgyUsageBar/*.swift`) 静态零网络/零侵入扫描退出码 0。
+## 协作与执行来源
+- **起源**：项目在反重力（Antigravity）开启，v1.0–v1.7 都在那边完成。
+- **Claude 主控**（2026-11-29 本人指定）：Claude 桌面版 Code 中本项目的对话，是 Claude 这边的主控。跨 Harness 续接以本文件和 Git 为准。
+- 2026-11-29｜Claude 桌面版 Code／主控｜接手并读完入口文档，登记主控。
+
+## v1.7 改动清单（全部完成）
+1. [x] **隐藏已归档对话（方案 A）**：
+   - [parser.py](src/agy_usage/parser.py) 新增 `load_conversation_metadata`（仅从 `conversation_summaries.db` `mode=ro&immutable=1` 独立查询 `conversation_summaries` 标题与 `conversations_fts WHERE chunk_index = -1` 的 `archived` 标志，绝不读取任何正文列）；
+   - [stats.py](src/agy_usage/stats.py) 新增 `is_archived`，使 `active_session`、`context_bloat_alerts` 与 `recent_24h_bloat_count` 自动排除已归档对话，同时保留近 7 天、历史累计与分模型总账完整入账；
+   - [cli.py](src/agy_usage/cli.py) 与 [render.py](src/agy_usage/render.py) 默认仅在焦点/`stats` 展示未归档对话（同名 `--conv` 优先未归档，显式指定已归档 UUID 仍可查，`stats --all` 显示 `(已归档)` 历史记录）；
+   - [Models.swift](macos/AgyUsageBar/Models.swift)、[UsageStore.swift](macos/AgyUsageBar/UsageStore.swift)、[PopoverViews.swift](macos/AgyUsageBar/PopoverViews.swift) 与 [StatusBarController.swift](macos/AgyUsageBar/StatusBarController.swift) 全面基于未归档会话列表渲染顶部胶囊、活跃主卡与统计页最近对话，对话被归档时自动解除旧固定/预览，并在收起 6s 签名中以只读 `stat` 感知 `conversation_summaries.db`/`db-wal` 变更。
+2. [x] **对话模型展示改为跟随最新一轮模型**：
+   - [stats.py](src/agy_usage/stats.py) 新增 `_pick_latest_model` 与 `latest_model`（取最近一轮非 `unknown` 实际模型），并据此匹配 `model_context_window`；
+   - [render.py](src/agy_usage/render.py)、[Models.swift](macos/AgyUsageBar/Models.swift) 与 [PopoverViews.swift](macos/AgyUsageBar/PopoverViews.swift) 主卡与近期列表改为显示最新模型与对应窗口上限，若同对话混用过多个底层模型（如 `Orchestrator` 接力或中途切换），显示紧凑 `+N` 标记并支持悬浮提示查看全部混用模型；`watch` 单步差异标记同步跟进最新模型。
+
+## 待办与后续优化（Backlog）
+- 当前无待办项（原 2 项已在 v1.7 全部完成并纳入单测）。
+
+## 当前已验证基线（v1.7）
+- **单测与红线**：`pytest -q` **25 passed**（新增 `conversations_fts` 归档标记读取与 FTS 正文金丝雀测试、方案 A 归档隐藏与历史保账测试、`latest_model` 与窗口上限跟随测试，及 CLI 端到端隐藏/切模型测试）；Python (`src/agy_usage/`)、Swift (`macos/AgyUsageBar/*.swift`) 静态零网络扫描与 `parser.py` SQL 无正文列审计退出码均为 0。
 - **真实日志与状态栏 App**：
-  - `agy-usage`、`agy-usage stats`、`agy-usage watch --once`、`agy-usage --json` 全通过，无 `K(千)`/`M(百万)`/`B(十亿)`/`104%` 残留；实机确认已执行 `/compact` 的对话进入 `is_compacted_pending = true` (`bloat_level = "compacted"`, `model_context_window = 512000`)；
-  - [build_menubar.sh](scripts/build_menubar.sh) 使用原生 `swiftc` 离线重建 `dist/AgyUsageBar.app`（`arm64` + `plutil -lint OK`）并已重新拉起运行；
-  - 执行前后 `conversation_summaries.db` / `-shm` / `-wal` 的 `mtime` 与大小完全未变（`DB_UNCHANGED=OK`）。
-- **仓库与系统状态**：仅执行本地 Git 基准提交，未配置 remote、未 push，未安装任何系统级常驻服务（可在菜单栏右键 `退出 AgyUsageBar` 关闭），未向 `~/.gemini/antigravity/` 写入任何文件。
+  - `agy-usage`、`agy-usage stats`、`agy-usage watch --once`、`agy-usage --json`、`agy-usage stats --json` 全通过；实机确认 `active_session` 仅选取未归档对话、`context_bloat_alerts` 与默认 `stats` 不含已归档对话、`latest_model` 变更时 `model_context_window` 准确跟随、且历史总账完整保留；
+  - [build_menubar.sh](scripts/build_menubar.sh) 使用原生 `swiftc` 离线重建 `dist/AgyUsageBar.app`（`1.7.0`，`arm64` + `plutil -lint OK`）并已重新拉起运行；
+  - `agy-usage --json` 单次执行前后 `conversation_summaries.db` / `-shm` / `-wal` 的 `mtime` 与大小完全未变（`CLI_DB_UNCHANGED=OK`）。
+- **仓库与系统状态**：本地 Git 基准提交为 v1.6，v1.7 改动留在工作区待你确认；已在本机配置并由用户在面板启用 Antigravity 原生 Sidecar（`AGY Usage 菜单栏`，`~/.gemini/config/sidecars/agy-usage-bar/sidecar.json`，`restart_policy: "on-failure"`），实现“随 Antigravity 启动自动拉起、退出自动关闭”；未配置 remote、未 push，未安装任何 macOS 开机自启或系统级常驻服务（登录项 / `launchd`，亦可在菜单栏右键 `退出 AgyUsageBar` 关闭），未向 `~/.gemini/antigravity/` 写入任何文件。
 
 ## v1.6 改动清单（全部完成）
 1. [x] **上下文超 100% 消除（方案 1）**：[render.py](src/agy_usage/render.py)、[Models.swift](macos/AgyUsageBar/Models.swift) 与 [PopoverViews.swift](macos/AgyUsageBar/PopoverViews.swift) 以 `250K` 建议压缩线为满格，超出时显示 `260.5K · 已超 250.0K 建议线` / `>250K`，彻底不再显示 `104%`。
@@ -25,7 +43,7 @@
 
 ## 必须持续遵守的硬约束
 1. **零封号与零网络红线**：绝不发任何外部网络请求，不探测本地语言服务器/RPC/端口，不读 `state.vscdb`、Cookie 或账号信息；Swift 端同样禁用任何网络框架。
-2. **隐私红线**：解析层严格仅保留 `transcript.jsonl` 的 8 个元数据字段，及 `conversation_summaries.db`（仅以 `mode=ro&immutable=1` 读取 `conversation_id` 与 `title` 两列），绝不读取、打印或存储对话正文/`preview`。
+2. **隐私红线**：解析层严格仅保留 `transcript.jsonl` 的 8 个元数据字段，及 `conversation_summaries.db`（仅以 `mode=ro&immutable=1` 读取 `conversation_id`/`title` 与 `chunk_index = -1` 元数据行的 `archived` 标志），绝不读取、打印或存储对话正文/`preview`/`user_body`/`agent_body`。
 3. **只读与仓库边界**：绝不写入或更改 `~/.gemini/antigravity/`（含不动 `.db`/`.db-shm`/`.db-wal`）；不加载与本项目无关的外部个人笔记库；未经明确授权不 `commit`、不 `push`、不装开机自启 daemon。
 
 ## 历史里程碑
@@ -84,10 +102,10 @@
   - `/usr/bin/time -p python3 -m agy_usage summary` 耗时 **0.24s**（远低于 2s 要求）
   - `models`、`sessions --top 5`、`trends`、`alerts --limit 5`、`watch --once` 全通过，源日志目录无任何新增写入
 
-## 当前可用命令与状态栏应用速查（v1.6）
-- `agy-usage`：默认总览面板（支持 `--conv <前缀/标题/备注>` 指定查看某对话；显示真实标题、20 格实时上下文刻度、模型官方窗口标注、`/compact` 压缩态识别、本对话累计拆解、近 5h/7d/累计、`近 5h 节奏` 与最多各 2 条近期告警；精简单位 `K/M/B`；加 `--detail` 展开完整分项与分模型）
-- `agy-usage stats`：一屏精简统计（分模型 + 最近 Top 5 对话 + 近 7 天趋势含相对峰值柱图与说明 + 1 行健康告警；支持 `--top N`、`--sort recent|total|uncached|context|cost`；加 `--all` 展开 5h 分段趋势、完整历史告警与 Top 20）
+## 当前可用命令与状态栏应用速查（v1.7）
+- `agy-usage`：默认总览面板（支持 `--conv <前缀/标题/备注>` 指定查看对话，同名优先未归档；显示真实标题、20 格实时上下文刻度、最新一轮模型及官方窗口标注、多模型 `(+N模型)` 提示、`/compact` 压缩态识别、本对话累计拆解、近 5h/7d/累计、`近 5h 节奏` 与最多各 2 条近期告警；精简单位 `K/M/B`；加 `--detail` 展开完整分项与分模型）
+- `agy-usage stats`：一屏精简统计（分模型 + 最近 Top 5 未归档对话 + 近 7 天趋势含相对峰值柱图与说明 + 1 行健康告警；支持 `--top N`、`--sort recent|total|uncached|context|cost`；加 `--all` 展开 5h 分段趋势、完整历史告警、历史归档对话与 Top 20）
 - `agy-usage watch`：实时盯当前活跃对话上下文与最近 8 轮单步变化（`--conv <前缀/标题/备注>` 指定对话、`--once` 单次快照）
 - `agy-usage alias`：查看本地备注表与配置文件路径；`agy-usage alias <短UUID> <备注名>` 绑定（优先级高于自动标题）；`agy-usage alias --rm <短UUID>` 移除
-- `dist/AgyUsageBar.app`：macOS 原生顶部状态栏应用（纯 4 格像素柱状图标 · 状态着微色、左键展开 `404×448` 一屏概览/统计弹窗、临时查看 vs 主动固定、2s/6s 无入侵同步、右键快速菜单；`bash scripts/build_menubar.sh` 重建、`open dist/AgyUsageBar.app` 启动）
+- `dist/AgyUsageBar.app`：macOS 原生顶部状态栏应用（纯 4 格像素柱状图标 · 状态着微色、左键展开 `404×448` 一屏概览/统计弹窗、自动隐藏已归档对话、最新一轮模型与 `+N` 多模型悬浮提示、临时查看 vs 主动固定、2s/6s 无入侵同步、右键快速菜单；已由 Antigravity 原生 Sidecar `AGY Usage 菜单栏` 随主程序启停托管，亦可在 `sidecar://dashboard` 开关、`bash scripts/build_menubar.sh` 重建或手动 `open dist/AgyUsageBar.app` 启动）
 - 全局选项（放命令前后均可）：`--json`（`watch` 除外）、`--no-cost`、`--data-dir`、`--config`、`--version`

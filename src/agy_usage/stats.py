@@ -84,6 +84,8 @@ class SessionStats:
     is_compacted_pending: bool = False
     last_checkpoint_local: str | None = None
     model_context_window: int | None = None
+    latest_model: str = "unknown"
+    is_archived: bool = False
 
     def to_dict(self) -> dict[str, object]:
         return asdict(self)
@@ -141,6 +143,7 @@ class ContextBloatAlert:
     peak_context: int
     primary_model: str
     last_active_local: str
+    latest_model: str = "unknown"
 
     def to_dict(self) -> dict[str, object]:
         return asdict(self)
@@ -319,6 +322,14 @@ def _pick_primary_model(records: list[StepRecord]) -> str:
     if not counts:
         return "unknown"
     return max(counts, key=lambda m: (counts[m], latest_ts[m], m))
+
+
+def _pick_latest_model(ordered: list[StepRecord]) -> str:
+    """Return the most recent non-unknown model from chronologically ordered records."""
+    for rec in reversed(ordered):
+        if rec.model != "unknown":
+            return rec.model
+    return "unknown"
 
 
 def _normalize_title(raw: str | None) -> str | None:
@@ -660,9 +671,11 @@ def build_usage_report(
         alias = resolve_alias(conv_id, config.aliases)
         title = _normalize_title(parse_result.titles.get(conv_id))
         display_name = _format_display_name(conv_id, alias, title)
+        is_archived = conv_id in parse_result.archived_conv_ids
         primary_model = _pick_primary_model(ordered)
+        latest_model = _pick_latest_model(ordered)
         model_context_window = resolve_model_context_window(
-            primary_model, config.model_context_windows
+            latest_model, config.model_context_windows
         )
         distinct_models = [m for m, _ in sorted(s_model_totals.items(), key=lambda kv: (-kv[1], kv[0]))]
 
@@ -724,10 +737,12 @@ def build_usage_report(
             is_compacted_pending=is_compacted_pending,
             last_checkpoint_local=last_checkpoint_local,
             model_context_window=model_context_window,
+            latest_model=latest_model,
+            is_archived=is_archived,
         )
         sessions_list.append(session_obj)
 
-        if bloat_level in ("warn", "high"):
+        if bloat_level in ("warn", "high") and not is_archived:
             bloat_alerts.append(
                 ContextBloatAlert(
                     conv_id=conv_id,
@@ -738,14 +753,16 @@ def build_usage_report(
                     peak_context=peak_ctx,
                     primary_model=primary_model,
                     last_active_local=session_obj.last_active_local,
+                    latest_model=latest_model,
                 )
             )
 
     sessions_list = sort_sessions(sessions_list, "total")
+    unarchived_sessions = [s for s in sessions_list if not s.is_archived]
     active_session: SessionStats | None = None
-    if sessions_list:
+    if unarchived_sessions:
         active_session = max(
-            sessions_list,
+            unarchived_sessions,
             key=lambda s: (s.last_active_ts, parse_result.conversation_mtimes.get(s.conv_id, 0.0)),
         )
 

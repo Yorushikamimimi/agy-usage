@@ -133,9 +133,20 @@ struct SessionPayload: Decodable, Identifiable {
     let isCompactedPending: Bool?
     let lastCheckpointLocal: String?
     let modelContextWindow: Int?
+    let latestModel: String?
+    let isArchived: Bool?
 
     var id: String { convId }
     var compactedPending: Bool { isCompactedPending ?? false }
+    var archived: Bool { isArchived ?? false }
+    var effectiveModel: String {
+        if let latestModel, !latestModel.isEmpty {
+            return latestModel
+        }
+        return primaryModel
+    }
+    var distinctKnownModels: [String] { models.filter { $0 != "unknown" } }
+    var otherModelsCount: Int { max(0, distinctKnownModels.count - 1) }
 
     enum CodingKeys: String, CodingKey {
         case convId = "conv_id"
@@ -162,6 +173,8 @@ struct SessionPayload: Decodable, Identifiable {
         case isCompactedPending = "is_compacted_pending"
         case lastCheckpointLocal = "last_checkpoint_local"
         case modelContextWindow = "model_context_window"
+        case latestModel = "latest_model"
+        case isArchived = "is_archived"
     }
 
     func isOverSuggestedLine(highThreshold: Int) -> Bool {

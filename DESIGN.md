@@ -1,4 +1,4 @@
-# agy-usage 设计文档（v1.6）
+# agy-usage 设计文档（v1.7）
 
 ## 1. 项目定位与一句话目标
 
@@ -19,7 +19,7 @@
    - `transcript.jsonl` 解析层实施**字段白名单**：逐行解析 JSON 后，仅提取并保留以下 8 个元数据字段：
      `step_index`、`type`、`status`、`created_at`、`model`、`input_tokens`、`cache_read_tokens`、`output_tokens`。
    - 其余所有字段（包括但不限于 `content`、`thinking`、`tool_calls`、`media` 等）在解析瞬间立即丢弃。
-   - 对话名称映射（v1.3）：仅通过 SQLite `file:...?mode=ro&immutable=1` 不可变只读模式查询同目录下 `conversation_summaries.db` 中的 `conversation_id` 与 `title` 两列，绝不读取 `preview`、`raw_summary`、`conversations_fts` 或任何对话正文。
+   - 对话元数据映射（v1.3 / v1.7）：仅通过 SQLite `file:...?mode=ro&immutable=1` 不可变只读模式查询同目录下 `conversation_summaries.db` 中 `conversation_summaries` 表的 `conversation_id` 与 `title` 两列，以及 `conversations_fts` 中 `chunk_index = -1` 元数据行的 `conversation_id` 与 `archived` 两列；绝不读取 `preview`、`raw_summary`、`user_body`、`agent_body` 或任何对话正文。
 3. **只读源目录与独立仓库红线**
    - 绝不向 `~/.gemini/antigravity/` 写入、修改或删除任何文件（包含不生成索引/缓存文件污染源目录）。
    - 本项目为独立仓库，不加载与本项目无关的外部个人笔记库。
@@ -31,7 +31,7 @@
 
 ### 3.1 数据源路径
 - 默认扫描路径：`~/.gemini/antigravity/brain/*/.system_generated/logs/transcript.jsonl`
-- 标题映射源（只读不可变）：`data_dir/../conversation_summaries.db`（存在时仅读取 `conversation_id` 与 `title`，不触碰 `.db`/`.db-shm`/`.db-wal`）
+- 元数据映射源（只读不可变）：`data_dir/../conversation_summaries.db`（存在时仅读取 `conversation_id`/`title` 与 `chunk_index = -1` 的 `archived` 标志，不读取正文列，也不写入 `.db`/`.db-shm`/`.db-wal`）
 - 支持通过全局参数 `--data-dir <path>` 或环境变量 `AGY_DATA_DIR` 覆盖根目录（方便测试与自定义数据目录）。
 - 说明：`brain/*` 目录既包含主对话，也可能包含子代理（subagent）会话；1.0 统一纳入总用量统计，因为它们同样真实消耗订阅额度。
 
@@ -62,11 +62,11 @@
 
 ---
 
-## 4. 产品功能与端侧形态（v1.6 范围）
+## 4. 产品功能与端侧形态（v1.7 范围）
 
 ### 4.1 形态与依赖
-- **终端 CLI（`agy-usage`）**：轻量高速、敲命令即出结果，搭配 `watch` 实时盯盘；数量单位采用极简英文缩写（`< 1,000` 原整数、`K`、`M`、`B`），实时上下文使用 20 格像素条以 `250.0K` 建议压缩线为满格（超出时明确提示 `已超 250.0K 建议线` 而非 `>100%`），模型名旁轻量标注纯本地静态窗口上限（如 `512K`、`1M`）；趋势表采用相对峰值柱图（`用量柱图 (相对峰值)`，标出相对该表最高时段的百分比与表底说明）。
-- **macOS 原生状态栏弹窗（`dist/AgyUsageBar.app`）**：零第三方依赖，直接基于系统 Swift 6 / SwiftUI / AppKit 编译，不占 Dock（`LSUIElement`），不装开机自启 daemon；**顶部状态栏仅保留 4 格堆叠纯像素图标（按正常/偏大/超线/已压缩自动着微色，并自适应浅/深色菜单栏）**，点击展开 `404×448` 一屏紧凑 `概览 / 统计` 原生毛玻璃弹窗。概览页专注展示活跃对话（**20 格长方形像素进度条**、**model + 官方窗口标注**、本对话累计与最新缓存命中）、`近 7 天` 与 `历史累计` 双卡及近期健康提醒；点击胶囊/告警/排行默认进入「临时查看」（关闭弹窗自动还原），仅主动点击图钉才锁定「已固定」；弹窗展开期间每 2s 高频刷新、收起时以 6s 只读文件元数据签名检查（外加 30s 兜底）实现低功耗同步。状态栏**默认隐藏参考费用**，可在右上角 `⋯` 菜单或右键菜单勾选开启。
+- **终端 CLI（`agy-usage`）**：轻量高速、敲命令即出结果，搭配 `watch` 实时盯盘；数量单位采用极简英文缩写（`< 1,000` 原整数、`K`、`M`、`B`），实时上下文使用 20 格像素条以 `250.0K` 建议压缩线为满格（超出时明确提示 `已超 250.0K 建议线` 而非 `>100%`），对话主模型跟随最新一轮实际模型（`latest_model`）并匹配纯本地静态窗口上限（如 `512K`、`1M`，多模型切换或 `Orchestrator` 接力时附加 `(+N模型)` 提示）；默认活跃焦点、近 24h 膨胀告警与 `stats` 对话排行按方案 A 自动隐藏已归档对话（历史总账完整保留，加 `stats --all` 可查看历史归档）；趋势表采用相对峰值柱图（`用量柱图 (相对峰值)`，标出相对该表最高时段的百分比与表底说明）。
+- **macOS 原生状态栏弹窗（`dist/AgyUsageBar.app`）**：零第三方依赖，直接基于系统 Swift 6 / SwiftUI / AppKit 编译，不占 Dock（`LSUIElement`），不装开机自启 daemon；**顶部状态栏仅保留 4 格堆叠纯像素图标（按正常/偏大/超线/已压缩自动着微色，并自适应浅/深色菜单栏）**，点击展开 `404×448` 一屏紧凑 `概览 / 统计` 原生毛玻璃弹窗。概览页专注展示未归档活跃对话（**20 格长方形像素进度条**、**最新一轮模型 + 官方窗口标注 + 多模型 `(+N)` 悬浮提示**、本对话累计与最新缓存命中）、`近 7 天` 与 `历史累计` 双卡及近期健康提醒（自动隐藏已归档对话）；点击胶囊/告警/排行默认进入「临时查看」（关闭弹窗自动还原），仅主动点击图钉才锁定「已固定」（对话被归档时自动释放）；弹窗展开期间每 2s 高频刷新、收起时以 6s 只读文件元数据签名检查（包含 `transcript.jsonl` 与 `conversation_summaries.db`/`db-wal` 的 stat，外加 30s 兜底）实现低功耗同步。状态栏**默认隐藏参考费用**，可在右上角 `⋯` 菜单或右键菜单勾选开启。
 - **运行环境**：Python 3.12+（仅 `rich` 与标准库）、macOS 原生 `swiftc`（仅 `AppKit` / `SwiftUI` / `Combine` / `Foundation`，严格零网络调用）。
 
 ### 4.2 全局选项
@@ -92,7 +92,7 @@
   - `insufficient`：活跃时段不足 3 个时显示 `样本积累中`。
 - **透明口径**：界面明确提示「基于近 7 天个人活跃 5h 节奏（或预算线）估算，非官方剩余额度」。
 
-> **对话命名优先级与零正文规范**：展示名称优先级为 `手动 alias > 只读 SQLite 对话标题 (title) > 短 UUID (前 8 位)`，全程绝不读取对话正文内容（`content`/`thinking`/`preview`/`conversations_fts`）。
+> **对话命名优先级与零正文规范**：展示名称优先级为 `手动 alias > 只读 SQLite 对话标题 (title) > 短 UUID (前 8 位)`，全程绝不读取对话正文内容（`content`/`thinking`/`preview`/`user_body`/`agent_body`）。
 
 ---
 
@@ -210,7 +210,7 @@ agy-usage/
 ## 8. 最小验收标准（DoD）与机器自验命令
 
 ### 8.1 验收标准（DoD）
-1. **隐私红线 100% 通过**：构造含唯一金丝雀正文（`content`/`thinking`/`tool_calls`/`media` 及 DB `preview`）的测试日志，金丝雀字符串绝不出现在解析结构、JSON 输出、终端输出与配置文件中。
+1. **隐私红线 100% 通过**：构造含唯一金丝雀正文（`content`/`thinking`/`tool_calls`/`media` 及 DB `preview`/`user_body`/`agent_body`）的测试日志与库表，金丝雀字符串绝不出现在解析结构、JSON 输出、终端输出与配置文件中。
 2. **零网络红线 100% 通过**：Python 与 Swift 源码静态扫描确认不含任何网络请求库或本地端口/RPC 探测调用（无 `urllib`、`http.client`、`requests`、`httpx`、`aiohttp`、`socket`、`state.vscdb`、`URLSession`、`CFNetwork`、`import Network`）。
 3. **核心口径与边界 100% 单测覆盖**：覆盖 `step_context = input + cache_read`、缺 `model` 归 `unknown`、残缺尾行安全跳过、UTC 转本地时区、`pace_5h` 三种模式、第 1 步冷启动不误报缓存失效、30K + <60% 准确告警、上下文膨胀提醒、参考费用估算与 `--no-cost`。
 4. **真实日志与原生状态栏应用跑通**：在本机 `~/.gemini/antigravity/brain` 全量真实日志上，默认总览、`stats`、`watch --once`、`--json`、`alias` 全部无报错运行；`dist/AgyUsageBar.app` 编译、plist 校验与本地启动正常。
@@ -222,7 +222,8 @@ agy-usage/
 pytest -q
 
 # 2. 静态零网络与零侵入检查（预期无任何匹配，返回退出码 0）
-! grep -rnE "urllib|http\.client|requests|httpx|aiohttp|socket|state\.vscdb|URLSession|CFNetwork|import Network" src/agy_usage/ macos/AgyUsageBar/
+! grep -rnE "urllib|http\.client|requests|httpx|aiohttp|socket|state\.vscdb" src/agy_usage/
+! grep -rnE "URLSession|CFNetwork|NWConnection|import Network|http://|https://" macos/AgyUsageBar/*.swift
 
 # 3. 真实日志 JSON 输出合法性与核心字段校验
 python3 -m agy_usage --json | python3 -c "import sys, json; d = json.load(sys.stdin); assert 'summary' in d and 'active_session' in d and 'pace_5h' in d"

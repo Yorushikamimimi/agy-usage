@@ -338,3 +338,83 @@ def test_model_context_window_resolution_and_config_override(tmp_path: Path) -> 
     assert resolve_model_context_window("gemini-4-neon-high", loaded.model_context_windows) == 512_000
     assert resolve_model_context_window("custom-model-v1", loaded.model_context_windows) == 128_000
 
+
+def test_archived_hiding_plan_a_keeps_historical_totals() -> None:
+    now = datetime(2026, 11, 23, 14, 0, 0, tzinfo=TZ_PLUS_8)
+    t_active = datetime(2026, 11, 23, 5, 0, 0, tzinfo=timezone.utc)
+    t_archived = datetime(2026, 11, 23, 5, 30, 0, tzinfo=timezone.utc)
+
+    r_act = _rec("c_act", 1, 1, t_active, "gemini-4-neon-high", 20_000, 30_000, 500)
+    r_arch = _rec("c_arch", 1, 1, t_archived, "gemini-4-hydrogen-xhigh", 260_000, 0, 1_000)
+
+    pr = ParseResult(
+        records=[r_act, r_arch],
+        file_count=2,
+        conversation_mtimes={"c_act": 100.0, "c_arch": 200.0},
+        archived_conv_ids={"c_arch"},
+    )
+    report = build_usage_report(pr, default_config(), Path("/tmp/brain"), now=now)
+
+    assert report.active_session is not None
+    assert report.active_session.conv_id == "c_act"
+    assert report.active_session.is_archived is False
+
+    # Bloat alerts & 24h bloat counter hide archived conversations
+    assert report.context_bloat_alerts == []
+    assert report.recent_24h_bloat_count == 0
+
+    # Historical totals, 7d, 5h, and model breakdowns retain archived conversations completely
+    assert report.total_conversations == 2
+    assert report.summary.steps == 2
+    assert report.summary.total == r_act.step_total + r_arch.step_total
+    assert report.last_7d.total == report.summary.total
+    assert report.rolling_5h.total == report.summary.total
+    assert {m.model for m in report.models} == {"gemini-4-neon-high", "gemini-4-hydrogen-xhigh"}
+
+    by_id = {s.conv_id: s for s in report.sessions}
+    assert by_id["c_arch"].is_archived is True
+    assert by_id["c_act"].is_archived is False
+
+    # Edge case: all conversations archived -> active_session is None, totals preserved
+    pr_all_arch = ParseResult(
+        records=[r_act, r_arch],
+        file_count=2,
+        archived_conv_ids={"c_act", "c_arch"},
+    )
+    rep_none = build_usage_report(pr_all_arch, default_config(), Path("/tmp/brain"), now=now)
+    assert rep_none.active_session is None
+    assert rep_none.summary.total == report.summary.total
+
+
+def test_latest_model_and_context_window_follow_most_recent_known() -> None:
+    now = datetime(2026, 11, 23, 14, 0, 0, tzinfo=TZ_PLUS_8)
+    base_t = datetime(2026, 11, 23, 5, 0, 0, tzinfo=timezone.utc)
+
+    # 3 historical turns on hydrogen-xhigh (1M) + latest turn switched to neon-high (512K)
+    recs = [
+        _rec("c_mix", 1, 1, base_t, "gemini-4-hydrogen-xhigh", 10_000, 0, 100),
+        _rec("c_mix", 2, 2, base_t + timedelta(minutes=1), "gemini-4-hydrogen-xhigh", 5_000, 20_000, 100),
+        _rec("c_mix", 3, 3, base_t + timedelta(minutes=2), "gemini-4-hydrogen-xhigh", 5_000, 30_000, 100),
+        _rec("c_mix", 4, 4, base_t + timedelta(minutes=3), "gemini-4-neon-high", 5_000, 155_000, 200),
+    ]
+    report = build_usage_report(ParseResult(records=recs, file_count=1), default_config(), Path("/tmp/brain"), now=now)
+    sess = report.sessions[0]
+    assert sess.primary_model == "gemini-4-hydrogen-xhigh"
+    assert sess.latest_model == "gemini-4-neon-high"
+    assert sess.model_context_window == 512_000
+    assert report.context_bloat_alerts[0].latest_model == "gemini-4-neon-high"
+
+    # Trailing unknown model preserves previous known model as latest_model
+    recs_with_unknown = recs + [
+        _rec("c_mix", 5, 5, base_t + timedelta(minutes=4), "unknown", 5_000, 160_000, 100),
+    ]
+    report_u = build_usage_report(
+        ParseResult(records=recs_with_unknown, file_count=1),
+        default_config(),
+        Path("/tmp/brain"),
+        now=now,
+    )
+    sess_u = report_u.sessions[0]
+    assert sess_u.latest_model == "gemini-4-neon-high"
+    assert sess_u.model_context_window == 512_000
+
